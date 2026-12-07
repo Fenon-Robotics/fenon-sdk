@@ -1,0 +1,20 @@
+[Unit]
+Description=Fenon RoboColosseum marker VLA inference
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/fenon-marker
+Environment=PYTHONUNBUFFERED=1
+Environment=MARKER_RUNTIME=cuda-graph
+Environment=HF_HUB_OFFLINE=1
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+ExecStart=/home/ubuntu/fenon-marker/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
