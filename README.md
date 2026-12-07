@@ -2,6 +2,27 @@
 
 Run Fenon's robotics models on your own data. The first model is hand-pose estimation on video.
 
+## Use a LeRobot observation with the marker policy
+
+Connect the lab workstation to the Lambda GPU over SSH and verify the policy at `http://localhost:8000/health`. The [lab setup and replay guide](examples/lambda_marker/README.md) includes the checkout, tunnel and a one-command run on a real observation.
+
+To use an existing LeRobot dataset in your application, install the checkout into its Python environment. The `policy` extra supplies NumPy and Pillow.
+
+```sh
+python -m pip install -e '.[policy]'
+```
+
+Point the client at the forwarded HTTP server. Pass one unbatched observation from the RoboColosseum DROID marker dataset. The SDK handles the camera upload in memory. The remote checkpoint handles normalization and returns 50 rows of seven Franka joint targets and a gripper target.
+
+```python
+from fenon import Fenon
+
+with Fenon.policy_client(base_url="http://localhost:8000") as policy:
+    actions = policy.predict_observation(dataset[0])
+```
+
+The dataset provides synchronized left and wrist camera images, an eight-value robot state, and a six-value Cartesian pose. See the [runnable dataset example](examples/lambda_marker/lerobot_replay.py) and [server setup](examples/lambda_marker/README.md).
+
 ## Sign in from your terminal
 
 Run `fenon login`, approve the device in the browser, and select a default project. A local script can then use

@@ -18,10 +18,10 @@ jobs:
         with:
           python-version: "3.13"
           enable-cache: true
-      - run: uv sync --frozen
+      - run: uv sync --frozen --extra policy
       - run: uv run --frozen ruff check .
       - run: uv run --frozen ruff format --check .
-      - run: uv run --frozen pyright
+      - run: uv run --frozen --extra policy pyright
       - run: uv run --frozen python scripts/check_comment_rules.py
       - run: uv run --frozen python scripts/generate_types.py --check
 
@@ -44,6 +44,8 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen
       - run: uv run --frozen pytest
+      - if: runner.os == 'Linux' && matrix.python == '3.13'
+        run: uv run --frozen --extra policy pytest tests/test_policy_observation.py
 
   lowest-dependencies:
     name: Tests with the lowest allowed dependencies

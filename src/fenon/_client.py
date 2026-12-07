@@ -19,6 +19,7 @@ from ._core import (
     open_http_clients,
 )
 from .models.pose import Pose
+from .policy import PolicyClient
 
 
 class Fenon:
@@ -40,6 +41,10 @@ class Fenon:
         configure_logging(settings.log)
         device = device_access(config.base_url, project) if config.api_key is None else None
         self._attach(config, open_http_clients(config, device=device))
+
+    @staticmethod
+    def policy_client(*, base_url: str = "http://localhost:8000", timeout: float = 120.0) -> PolicyClient:
+        return PolicyClient(base_url=base_url, timeout=timeout)
 
     @classmethod
     def _from_clients(cls, config: ClientConfig, clients: HttpClients) -> Self:
