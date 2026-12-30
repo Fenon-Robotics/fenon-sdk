@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .._core import FenonError
+from .can import CanBoards
 from .config import WORKSTATION_LIMITS
 from .link import ConsoleLink
 from .places import Places
@@ -19,9 +20,12 @@ from .ports import Boards
 from .rig import ArmReading, Rig
 
 _NO_ARMS = (
-    "No arms found yet. Check the USB cable and the arm's power. "
+    "No arms found yet. Check the USB cable and the arm's power, and a Piper's CAN adapter. "
     "If its board isn't recognised, name its USB port with --port."
 )
+
+
+_MAKES = {"so101": "SO-101", "piper": "Piper"}
 
 
 def describe(arm: ArmReading) -> str:
@@ -30,7 +34,7 @@ def describe(arm: ArmReading) -> str:
         case "looking":
             return f"{name}: looking"
         case "ready":
-            return f"{name}: SO-101 connected"
+            return f"{name}: {_MAKES[arm.kind]} connected"
         case "silent":
             return f"{name}: not answering. Check its power."
         case "busy":
@@ -39,6 +43,11 @@ def describe(arm: ArmReading) -> str:
             return (
                 f"{name}: this user can't open {arm.device}. On Linux, run "
                 "`sudo usermod -aG dialout $USER`, then sign out and in."
+            )
+        case "down":
+            return (
+                f"{name}: its CAN adapter is off. Run "
+                f"`sudo ip link set {arm.device} up type can bitrate {WORKSTATION_LIMITS.can_bit_rate}`."
             )
         case "unsupported":
             models = ", ".join(str(model) for model in arm.motor_models)
@@ -55,6 +64,7 @@ async def _open_unless_shown(link: ConsoleLink, open_page: Callable[[], None]) -
 def run_workstation(
     boards: Boards,
     *,
+    can: CanBoards | None = None,
     places: Path,
     computer: str,
     project: str,
@@ -63,7 +73,7 @@ def run_workstation(
     open_page: Callable[[], None],
     port: int = WORKSTATION_LIMITS.link_port,
 ) -> None:
-    rig = Rig(boards, calibrations=places.with_name("calibration"))
+    rig = Rig(boards, calibrations=places.with_name("calibration"), can=can)
     link = ConsoleLink(rig, Places(places), computer=computer, project=project, console=console)
 
     async def run() -> None:

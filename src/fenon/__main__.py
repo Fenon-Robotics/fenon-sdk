@@ -163,7 +163,15 @@ def _workstation_sign_in(args: argparse.Namespace) -> tuple[str, _Choice]:
 
 
 def _connect_workstation(args: argparse.Namespace) -> None:
-    from ._workstation import PretendBoards, UsbBoards, run_workstation
+    from ._workstation import (
+        NoBoards,
+        NoCanBoards,
+        PretendBoards,
+        PretendPipers,
+        UsbBoards,
+        can_boards,
+        run_workstation,
+    )
 
     console, choice = _workstation_sign_in(args)
     page = f"{console}/{choice.workspace}/{choice.project}/workstations/this-computer"
@@ -176,8 +184,13 @@ def _connect_workstation(args: argparse.Namespace) -> None:
         with suppress(webbrowser.Error):
             webbrowser.open(page)
 
+    boards = PretendBoards() if args.pretend else UsbBoards(args.port)
+    can = can_boards() if not args.pretend and not args.port else NoCanBoards()
+    if args.pretend == "piper":
+        boards, can = NoBoards(), PretendPipers()
     run_workstation(
-        PretendBoards() if args.pretend else UsbBoards(args.port),
+        boards,
+        can=can,
         places=credential_path().with_name(
             "pretend-workstation.json" if args.pretend else "workstation.json"
         ),
@@ -206,7 +219,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     connect.add_argument(
         "--port", action="append", default=[], metavar="DEVICE", help="use only this USB port"
     )
-    connect.add_argument("--pretend", action="store_true", help=argparse.SUPPRESS)
+    connect.add_argument(
+        "--pretend", nargs="?", const="so101", choices=("so101", "piper"), help=argparse.SUPPRESS
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "login":

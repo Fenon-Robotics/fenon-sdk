@@ -52,6 +52,8 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `_workstation/config.py` | `_workstation` | `WorkstationLimits`, `WORKSTATION_LIMITS`: motor bus, arm search and local link values | stdlib | built |
 | `_workstation/motors.py` | `_workstation` | `MotorBus`: reads model number, position and calibrated range from Feetech STS3215 and Hiwonder HX-30HM motors, and nothing else; `SO101_JOINTS`; the `BoardLink` a serial port or pretend arm satisfies | `_workstation.config` | built |
 | `_workstation/calibration.py` | `_workstation` | `Calibration`: LeRobot's steps for one arm, the backup, the write, its checks and putting the old values back. The only module that writes to a motor | `_workstation.config`, `_workstation.motors` | built |
+| `_workstation/can.py` | `_workstation` | `can_boards()`: CAN adapters on Linux (kernel socket) and macOS (`gs_usb` over USB). A `CanLink` can only receive; `BoardDownError` for an interface that is off | `_workstation.config`, `_workstation.piper`, `_workstation.ports`; `usb`, `libusb_package` (macOS, when used) | built |
+| `_workstation/piper.py` | `_workstation` | `PiperBus`: a Piper's CAN messages as joint angles, for the robot arm and the one held | `_workstation.config` | built |
 | `_workstation/ports.py` | `_workstation` | `UsbBoards`: which USB boards to open, their stable IDs, why one can't be opened (`BoardBusyError` with the program's name, `BoardForbiddenError`), and every later failure as an `OSError` | `_workstation.config`, `_workstation.motors`, `serial` (when used) | built |
 | `_workstation/rig.py` | `_workstation` | `Rig`: finds arms and follows each on its own thread; `ArmReading` (status, live joints, the gripper's calibrated range, whether it is being moved) | `_workstation.config`, `_workstation.motors`, `_workstation.ports` | built |
 | `_workstation/places.py` | `_workstation` | `Places`: which arm stands where, saved in `~/.config/fenon/workstation.json` | `pydantic` | built |
@@ -96,6 +98,7 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `live/test_results.py` | Parsing, ordering, matching by media time, unmatched results, gaps, contract mismatches | built |
 | `live/test_runner.py` | The runner on fake media: new sessions, refusals, lost connections, early ends, Ctrl-C, Jupyter, contract mismatches | built |
 | `models/pose/test_hamer_live.py` | Typed live frames, the shared `Hand` (schemas compared), `save`, `pose.hand(mode="live")` on fake media, the missing extra | built |
+| `workstation/test_can.py`, `test_piper.py` | A USB adapter byte for byte, Linux interfaces, that nothing can be sent; messages to angles, a pair on one adapter, quiet and unplugged arms | built |
 | `workstation/test_calibration.py` | LeRobot's values, nothing stored before saving, and the old values back after each kind of failure | built |
 | `workstation/test_motors.py`, `test_ports.py`, `test_rig.py` | Packets byte for byte, and that reading never writes; which boards are opened and why one isn't; arms found, moved, silent, unplugged, busy, unsupported | built |
 | `workstation/test_link.py`, `test_command.py` | The link over real sockets (every other origin refused, places, unknown messages); sign-in and project choice, and a whole run on pretend arms | built |

@@ -15,7 +15,7 @@ from fenon._workstation.places import Place, Places
 from fenon._workstation.rig import ArmReading, Rig
 
 CONSOLE = "https://console.fenon.ai"
-JOINTS = {"shoulder_pan": 2048}
+JOINTS: dict[str, float] = {"shoulder_pan": 2048}
 LEFT_LEADER = Place(side="left", role="leader")
 
 
@@ -64,6 +64,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "id": "A1",
                     "device": "/dev/a",
                     "status": "ready",
+                    "kind": "so101",
                     "used_by": None,
                     "place": None,
                     "joints": JOINTS,
@@ -77,6 +78,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "id": "B2",
                     "device": "/dev/b",
                     "status": "busy",
+                    "kind": "so101",
                     "used_by": "python3.12",
                     "place": None,
                     "joints": None,

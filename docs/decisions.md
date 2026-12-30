@@ -12,6 +12,27 @@ session. The next CLI command can finish that revocation if interrupted. Signing
 An API key would outlive the login and could not be revoked from the device list. The console and API must both
 support the device exchange before users can sign in with it.
 
+## 2026-12-30 Piper arms are listened to over CAN, never spoken to
+
+Decision: `fenon workstation connect` also finds AgileX Piper arms. A Piper repeats its joint angles by itself, so
+`can.py` has no way to send a message at all: a link has only `receive` and `close`. Linux uses the kernel's CAN socket;
+macOS has no driver for these adapters, so we speak the `gs_usb` protocol over USB with `pyusb` and the libusb that
+`libusb-package` carries (macOS only, about 70 kB). The adapter runs in normal mode, not listen-only: it has to
+acknowledge messages, or an arm alone with it would never get one through.
+
+AgileX's usual pair shares one bus. The robot arm reports, and the arm a person holds sends the same values as commands, so
+one adapter can be two arms: the board's ID, and the same with `-held`. An arm is live only while all three of its joint
+messages are under half a second old. Each `State` arm says its `kind`; a Piper's joints are degrees and its gripper
+millimetres.
+
+Rejected: AgileX's `piper_sdk` (needs `python-can` and a system libusb, and its interface can also move the arm); asking for
+administrator rights to switch a Linux interface on (we print the command instead).
+
+Limits: tried with a pretend pair, a Linux kernel's virtual CAN bus and a fake USB adapter, **never a real Piper**. Another
+program that commands an arm on the same bus looks like an arm being held. Any `gs_usb` adapter plugged in is opened at
+1 Mbit/s when the command runs, so unplug one that belongs to something else. A Piper isn't calibrated here: it keeps its
+own zero.
+
 ## 2026-12-30 Calibration writes nothing before Save, and checks itself
 
 Decision: `calibration.py` follows LeRobot's steps (middle pose, then every joint end to end) but works the values out

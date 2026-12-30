@@ -6,6 +6,9 @@ ever the latest complete reading: they are ``None`` from the moment a motor stop
 is never passed on as live. A silent board stays open between tries, because reopening one can restart
 whatever is behind it.
 
+A Piper is only listened to (``piper.py``). Two of them can share one adapter: the robot arm keeps the board's
+ID, and the one a person holds is the same ID with ``-held``.
+
 A calibration runs on the arm's own thread, so nothing else talks to its motors meanwhile. ``_attempts`` holds
 the one attempt an arm can have, from its start until its page is done with how it ended, whatever happens to
 the board in between: it can leave, come back as another reader, or go silent. Only the attempt's own ID can
@@ -30,12 +33,14 @@ from threading import Event, Lock, Thread
 from typing import Literal
 
 from .calibration import ENDED, Calibration, CalibrationState, arm_named, unfinished_arms
+from .can import BoardDownError, CanBoards, NoCanBoards
 from .config import WORKSTATION_LIMITS
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, MotorBus, MotorSilentError
-from .ports import Board, BoardBusyError, BoardForbiddenError, Boards
+from .piper import PiperArm, PiperBus
+from .ports import ArmKind, Board, BoardBusyError, BoardForbiddenError, Boards
 
 CalibrationAction = Literal["start", "set_middle", "save", "cancel"]
-ArmStatus = Literal["looking", "ready", "silent", "busy", "forbidden", "unsupported"]
+ArmStatus = Literal["looking", "ready", "silent", "busy", "forbidden", "unsupported", "down"]
 
 
 @dataclass(frozen=True)
@@ -43,8 +48,9 @@ class ArmReading:
     id: str
     device: str
     status: ArmStatus
+    kind: ArmKind = "so101"
     used_by: str | None = None
-    joints: dict[str, int] | None = None
+    joints: dict[str, float] | None = None
     gripper_range: tuple[int, int] | None = None
     moved: bool = False
     motor_models: tuple[int, ...] = ()
@@ -72,6 +78,7 @@ class _Attempt:
 class _Reader:
     board: Board
     reading: ArmReading
+    extra: tuple[ArmReading, ...] = ()
     stop: Event = field(default_factory=Event)
     thread: Thread | None = None
     attempt: _Attempt | None = None
@@ -79,9 +86,15 @@ class _Reader:
 
 class Rig:
     def __init__(
-        self, boards: Boards, *, calibrations: Path, monotonic: Callable[[], float] = time.monotonic
+        self,
+        boards: Boards,
+        *,
+        calibrations: Path,
+        can: CanBoards | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._boards = boards
+        self._can = can or NoCanBoards()
         self._calibrations = calibrations
         self._monotonic = monotonic
         self._readers: dict[str, _Reader] = {}
@@ -115,7 +128,11 @@ class Rig:
 
     def arms(self) -> list[ArmReading]:
         with self._lock:
-            readings = {reader.board.id: reader.reading for reader in self._readers.values()}
+            readings = {
+                reading.id: reading
+                for reader in self._readers.values()
+                for reading in (reader.reading, *reader.extra)
+            }
             for arm in self._unfinished_ids():
                 reading = readings.get(arm) or ArmReading(arm, "", "silent")
                 readings[arm] = replace(reading, unfinished=True, gripper_range=None)
@@ -169,7 +186,8 @@ class Rig:
 
     def _search_loop(self) -> None:
         while not self._stop.is_set():
-            self._follow({board.device: board for board in self._boards.present()})
+            present = [*self._boards.present(), *self._can.present()]
+            self._follow({board.device: board for board in present})
             self._look_for_unfinished()
             self._stop.wait(WORKSTATION_LIMITS.search_period_s)
 
@@ -182,7 +200,7 @@ class Rig:
             self._leaving = [reader for reader in self._leaving if reader.thread and reader.thread.is_alive()]
             for device, board in present.items():
                 if device not in self._readers:
-                    reader = _Reader(board, ArmReading(board.id, device, "looking"))
+                    reader = _Reader(board, ArmReading(board.id, device, "looking", board.kind))
                     reader.thread = Thread(
                         target=self._read_loop, args=(reader,), name=f"fenon-arm-{board.id}", daemon=True
                     )
@@ -192,16 +210,56 @@ class Rig:
     def _read_loop(self, reader: _Reader) -> None:
         try:
             while not reader.stop.is_set():
-                self._read_board(reader)
+                if reader.board.kind == "piper":
+                    self._listen(reader)
+                else:
+                    self._read_board(reader)
                 self._end_attempt(reader)
                 reader.stop.wait(WORKSTATION_LIMITS.search_period_s)
         finally:
-            self._report(reader, ArmReading(reader.board.id, reader.board.device, "silent"))
+            board = reader.board
+            self._report(reader, ArmReading(board.id, board.device, "silent", board.kind))
             self._end_attempt(reader)
 
-    def _report(self, reader: _Reader, reading: ArmReading) -> None:
+    def _report(self, reader: _Reader, reading: ArmReading, *extra: ArmReading) -> None:
         with self._lock:
-            reader.reading = reading
+            reader.reading, reader.extra = reading, extra
+
+    def _listen(self, reader: _Reader) -> None:
+        board = reader.board
+        waiting = ArmReading(board.id, board.device, "silent", "piper")
+        try:
+            link = self._can.open(board)
+        except BoardBusyError:
+            self._report(reader, replace(waiting, status="busy"))
+            return
+        except BoardDownError:
+            self._report(reader, replace(waiting, status="down"))
+            return
+        except OSError:
+            self._report(reader, waiting)
+            return
+        bus = PiperBus()
+        robot, held = _Piper(bus.robot, waiting), _Piper(bus.held, replace(waiting, id=f"{board.id}-held"))
+        started = due = self._monotonic()
+        try:
+            while not reader.stop.is_set():
+                frame = link.receive(WORKSTATION_LIMITS.read_period_s)
+                now = self._monotonic()
+                if frame is not None:
+                    bus.take(*frame, now)
+                if now < due:
+                    continue
+                due = now + WORKSTATION_LIMITS.read_period_s
+                heard = [reading for piper in (robot, held) if (reading := piper.reading(now)) is not None]
+                if heard:
+                    self._report(reader, *heard)
+                elif now - started > WORKSTATION_LIMITS.can_silence_s:
+                    self._report(reader, waiting)
+        except OSError:
+            self._report(reader, waiting)
+        finally:
+            link.close()
 
     def _read_board(self, reader: _Reader) -> None:
         waiting = ArmReading(reader.board.id, reader.board.device, "silent")
@@ -289,6 +347,31 @@ def _next(actions: SimpleQueue[CalibrationAction]) -> CalibrationAction | None:
         return actions.get_nowait()
     except Empty:
         return None
+
+
+class _Piper:
+    def __init__(self, arm: PiperArm, waiting: ArmReading) -> None:
+        self._arm = arm
+        self._waiting = waiting
+        self._was_heard = False
+        self._history: deque[tuple[float, dict[str, float]]] = deque()
+
+    def reading(self, now: float) -> ArmReading | None:
+        joints = self._arm.joints(now)
+        if joints is None:
+            self._history.clear()
+            return self._waiting if self._was_heard else None
+        self._was_heard = True
+        self._history.append((now, joints))
+        while now - self._history[0][0] > WORKSTATION_LIMITS.moved_window_s:
+            self._history.popleft()
+        first = self._history[0][1]
+        moved = any(
+            abs(seen[name] - first[name]) > WORKSTATION_LIMITS.moved_degrees
+            for _, seen in self._history
+            for name in first
+        )
+        return replace(self._waiting, status="ready", joints=joints, moved=moved)
 
 
 def _moved(readings: list[dict[str, int]]) -> bool:

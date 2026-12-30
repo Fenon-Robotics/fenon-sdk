@@ -24,6 +24,7 @@ from websockets.typing import Origin
 from .calibration import Step
 from .config import WORKSTATION_LIMITS
 from .places import Place, Places
+from .ports import ArmKind
 from .rig import ArmReading, ArmStatus, CalibrationAction, Rig
 
 LINK_VERSION = 1
@@ -44,9 +45,10 @@ class ArmState(BaseModel):
     id: str
     device: str
     status: ArmStatus
+    kind: ArmKind
     used_by: str | None
     place: Place | None
-    joints: dict[str, int] | None
+    joints: dict[str, float] | None
     gripper_range: tuple[int, int] | None
     moved: bool
     calibration: CalibrationReport | None
@@ -111,6 +113,7 @@ class ConsoleLink:
             id=arm.id,
             device=arm.device,
             status=arm.status,
+            kind=arm.kind,
             used_by=arm.used_by,
             place=self._places.of(arm.id),
             joints=arm.joints,

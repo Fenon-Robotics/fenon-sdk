@@ -1,0 +1,183 @@
+"""CAN adapters: bytes to and from a USB one, a Linux interface, and that no message can be sent."""
+
+import errno
+import struct
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from fenon._workstation import can
+from fenon._workstation.can import BoardDownError, KernelCanBoards, UsbCanBoards, bit_timing
+from fenon._workstation.ports import Board, BoardBusyError
+
+F0_LIMITS = (0, 48_000_000, 1, 16, 1, 8, 4, 1, 1024, 1)
+G4_LIMITS = (0, 170_000_000, 1, 256, 1, 128, 128, 1, 512, 1)
+needs_symlinks = pytest.mark.skipif(sys.platform == "win32", reason="Windows needs rights to make symlinks")
+
+
+@pytest.mark.parametrize("limits", [F0_LIMITS, G4_LIMITS, (0, 80_000_000, *F0_LIMITS[2:])])
+def test_every_clock_gives_one_megabit(limits: tuple[int, ...]):
+    propagation, first, second, _, scale = bit_timing(limits)
+    quanta = 1 + propagation + first + second
+    assert limits[1] / scale / quanta == 1_000_000
+    assert 0.8 <= (1 + propagation + first) / quanta <= 0.9
+
+
+def test_a_clock_that_cannot_is_an_error():
+    with pytest.raises(OSError, match="1 Mbit/s"):
+        bit_timing((0, 7_000_001, *F0_LIMITS[2:]))
+
+
+class Adapter:
+    def __init__(self) -> None:
+        self.idVendor, self.idProduct = 0x1D50, 0x606F
+        self.bus, self.address, self.serial_number = 1, 4, "ABC"
+        self.sent: list[tuple[int, int, int, int, bytes]] = []
+        self.arrives: list[bytes] = []
+        self.refusal: OSError | None = None
+
+    def ctrl_transfer(self, kind: int, request: int, value: int, index: int, data: bytes | int) -> bytes:
+        if self.refusal is not None:
+            raise self.refusal
+        if isinstance(data, int):
+            return struct.pack("<10I", *F0_LIMITS)[:data]
+        self.sent.append((kind, request, value, index, data))
+        return b""
+
+    def read(self, endpoint: int, size: int, timeout: int) -> bytes:
+        assert endpoint == 0x81
+        if not self.arrives:
+            raise OSError(errno.ETIMEDOUT, "Nothing yet")
+        return self.arrives.pop(0)
+
+
+@pytest.fixture
+def adapter(monkeypatch: pytest.MonkeyPatch) -> Adapter:
+    pytest.importorskip("usb.core")
+    adapter = Adapter()
+    monkeypatch.setattr(UsbCanBoards, "_adapters", lambda self: [adapter])
+    monkeypatch.setattr("usb.util.dispose_resources", lambda device: None)
+    return adapter
+
+
+def test_a_usb_adapter_is_started_heard_and_stopped(adapter: Adapter):
+    [board] = UsbCanBoards().present()
+    assert (board, board.serial, board.kind) == (Board("ABC", "usb-can:1:4"), "ABC", "piper")
+    link = UsbCanBoards().open(board)
+    assert adapter.sent == [
+        (0x41, 0, 1, 0, bytes.fromhex("efbe0000")),
+        (0x41, 2, 0, 0, bytes(8)),
+        (0x41, 1, 0, 0, struct.pack("<5I", 1, 12, 2, 1, 3)),
+        (0x41, 2, 0, 0, bytes.fromhex("0100000000000000")),
+    ]
+    heard = bytes.fromhex("ffffffff" + "a5020000" + "08000000" + "0102030405060708")
+    echo = bytes.fromhex("00000000" + "a6020000" + "08000000" + "1111111111111111")
+    fault = bytes.fromhex("ffffffff" + "04000020" + "08000000" + "0000000000000000")
+    adapter.arrives = [echo + fault + heard + heard[:7]]
+    assert link.receive(0.01) == (0x2A5, bytes(range(1, 9)))
+    assert link.receive(0.01) is None
+    link.close()
+    assert adapter.sent[-1] == (0x41, 2, 0, 0, bytes(8))
+
+
+def test_a_usb_adapter_in_use_is_busy(adapter: Adapter):
+    [board] = UsbCanBoards().present()
+    adapter.refusal = OSError(errno.EACCES, "Access denied")
+    with pytest.raises(BoardBusyError):
+        UsbCanBoards().open(board)
+
+
+def interface(
+    root: Path, name: str, *, kind: str = "280", serial: str | None = None, up: bool = True
+) -> None:
+    usb = root / "usb" / name
+    (usb / "1-1:1.0").mkdir(parents=True)
+    if serial is not None:
+        (usb / "serial").write_text(serial + "\n")
+    folder = root / "net" / name
+    folder.mkdir(parents=True)
+    (folder / "type").write_text(kind + "\n")
+    (folder / "flags").write_text("0x1\n" if up else "0x0\n")
+    (folder / "device").symlink_to(usb / "1-1:1.0")
+
+
+@needs_symlinks
+def test_linux_interfaces_are_known_by_their_adapters_serial(tmp_path: Path):
+    interface(tmp_path, "eth0", kind="1", serial="NET")
+    interface(tmp_path, "can0", serial="AAA")
+    interface(tmp_path, "can1", serial="TWIN")
+    interface(tmp_path, "can2", serial="TWIN")
+    interface(tmp_path, "can3")
+    boards = KernelCanBoards(tmp_path / "net").present()
+    assert [(board.id, board.device) for board in boards] == [
+        ("AAA", "can0"),
+        ("can1", "can1"),
+        ("can2", "can2"),
+        ("can3", "can3"),
+    ]
+    assert {board.kind for board in boards} == {"piper"}
+
+
+@needs_symlinks
+def test_a_linux_interface_that_is_off_says_so(tmp_path: Path):
+    interface(tmp_path, "can0", serial="AAA", up=False)
+    with pytest.raises(BoardDownError, match="can0"):
+        KernelCanBoards(tmp_path / "net").open(Board("AAA", "can0", kind="piper"))
+
+
+class KernelSocket:
+    def __init__(self, *kind: object) -> None:
+        self.kind = kind
+        self.options: list[tuple[object, ...]] = []
+        self.bound: object = None
+        self.arrives = [struct.pack("=IB3x8s", 0x2A6, 8, bytes(range(8)))]
+
+    def setsockopt(self, *option: object) -> None:
+        self.options.append(option)
+
+    def bind(self, address: object) -> None:
+        self.bound = address
+
+    def settimeout(self, seconds: float) -> None:
+        pass
+
+    def recv(self, size: int) -> bytes:
+        if not self.arrives:
+            raise TimeoutError
+        return self.arrives.pop(0)[:size]
+
+    def close(self) -> None:
+        pass
+
+
+@needs_symlinks
+def test_a_linux_interface_is_listened_to(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    made: list[KernelSocket] = []
+
+    def make(*kind: object) -> KernelSocket:
+        made.append(KernelSocket(*kind))
+        return made[-1]
+
+    numbers = {"AF_CAN": 29, "SOCK_RAW": 3, "CAN_RAW": 1, "SOL_CAN_RAW": 101, "CAN_RAW_FILTER": 1}
+    masks = {"CAN_SFF_MASK": 0x7FF, "CAN_EFF_FLAG": 0x80000000, "CAN_RTR_FLAG": 0x40000000}
+    monkeypatch.setattr(can, "socket", SimpleNamespace(socket=make, **numbers, **masks))
+    interface(tmp_path, "can0", serial="AAA")
+    link = KernelCanBoards(tmp_path / "net").open(Board("AAA", "can0", kind="piper"))
+    [opened] = made
+    assert (opened.kind, opened.bound) == ((29, 3, 1), ("can0",))
+    [(level, option, wanted)] = opened.options
+    assert (level, option) == (101, 1)
+    assert isinstance(wanted, bytes)
+    assert struct.pack("=II", 0x2A5, 0xC00007FF) in wanted
+    assert link.receive(0.01) == (0x2A6, bytes(range(8)))
+    assert link.receive(0.01) is None
+
+
+def test_nothing_can_send_a_message():
+    for link in (can._KernelLink, can._UsbCanLink):
+        assert [name for name in vars(link) if not name.startswith("_")] == ["receive", "close"]
+    source = Path(can.__file__).read_text(encoding="utf-8")
+    assert ".send" not in source
+    assert ".write(" not in source

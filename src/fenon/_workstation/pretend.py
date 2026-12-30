@@ -8,11 +8,14 @@ it in ``written``; a write anywhere else, or to a locked motor's stored values, 
 from __future__ import annotations
 
 import math
+import struct
 import time
 from collections.abc import Callable
 from typing import ClassVar
 
+from .can import CanFrame, CanLink
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, BoardLink, checksum
+from .piper import PIPER_JOINTS
 from .ports import Board
 
 _SWAY_TICKS = 300
@@ -127,3 +130,48 @@ class PretendBoards:
 
     def open(self, board: Board) -> BoardLink:
         return PretendArm()
+
+
+class PretendPiperPair:
+    def __init__(self, *, monotonic: Callable[[], float] = time.monotonic) -> None:
+        self.unplugged = False
+        self.closed = False
+        self.speaks = {"robot", "held"}
+        self.angles: dict[str, float] | None = None
+        self._monotonic = monotonic
+        self._waiting: list[CanFrame] = []
+
+    def _angles(self, who: str) -> dict[str, float]:
+        if self.angles is not None:
+            return self.angles
+        now = self._monotonic() - (0.15 if who == "robot" else 0)
+        turn, phase = divmod(now / _SWAY_S, 1)
+        swaying = PIPER_JOINTS[int(turn) % len(PIPER_JOINTS)]
+        rest = dict(zip(PIPER_JOINTS, (0.0, 60.0, -60.0, 0.0, 20.0, 0.0, 30.0), strict=True))
+        return {**rest, swaying: rest[swaying] + 25 * math.sin(2 * math.pi * phase)}
+
+    def _frames(self, who: str) -> list[CanFrame]:
+        values = [round(value * 1000) for value in self._angles(who).values()]
+        joints, gripper = (0x2A5, 0x2A8) if who == "robot" else (0x155, 0x159)
+        pairs = [struct.pack(">ii", *values[at : at + 2]) for at in (0, 2, 4)]
+        moves = [(joints + part, data) for part, data in enumerate(pairs)]
+        return [*moves, (gripper, struct.pack(">ihBB", values[6], 0, 0, 0))]
+
+    def receive(self, timeout_s: float) -> CanFrame | None:
+        if self.unplugged:
+            raise OSError("The adapter was unplugged.")
+        if not self._waiting:
+            time.sleep(min(timeout_s, 0.005))
+            self._waiting = [frame for who in sorted(self.speaks) for frame in self._frames(who)]
+        return self._waiting.pop(0) if self._waiting else None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class PretendPipers:
+    def present(self) -> list[Board]:
+        return [Board("PRETEND-CAN", "pretend-can", "PRETEND-CAN", kind="piper")]
+
+    def open(self, board: Board) -> CanLink:
+        return PretendPiperPair()
