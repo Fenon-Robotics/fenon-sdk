@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from typing import ClassVar
 
-from .can import CanFrame, CanLink
+from .can import CanLink, CanMessage
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, BoardLink, checksum
 from .piper import PIPER_JOINTS
 from .ports import Board
@@ -140,7 +140,6 @@ class PretendPiperPair:
         self.before_receive: Callable[[], object] | None = None
         self.angles: dict[str, float] | None = None
         self._monotonic = monotonic
-        self._waiting: list[CanFrame] = []
 
     def _angles(self, who: str) -> dict[str, float]:
         if self.angles is not None:
@@ -151,25 +150,20 @@ class PretendPiperPair:
         rest = dict(zip(PIPER_JOINTS, (0.0, 60.0, -60.0, 0.0, 20.0, 0.0, 30.0), strict=True))
         return {**rest, swaying: rest[swaying] + 25 * math.sin(2 * math.pi * phase)}
 
-    def _frames(self, who: str) -> list[CanFrame]:
+    def _messages(self, who: str) -> list[CanMessage]:
         values = [round(value * 1000) for value in self._angles(who).values()]
         joints, gripper = (0x2A5, 0x2A8) if who == "robot" else (0x155, 0x159)
         pairs = [struct.pack(">ii", *values[at : at + 2]) for at in (0, 2, 4)]
-        moves = [(joints + part, data) for part, data in enumerate(pairs)]
-        return [*moves, (gripper, struct.pack(">ihBB", values[6], 0, 0, 0))]
+        moves = [CanMessage(joints + part, data, 0.0) for part, data in enumerate(pairs)]
+        return [*moves, CanMessage(gripper, struct.pack(">ihBB", values[6], 0, 0, 0), 0.0)]
 
-    def receive(self, timeout_s: float) -> CanFrame | None:
+    def receive(self, timeout_s: float) -> list[CanMessage]:
         if self.before_receive is not None:
             self.before_receive()
         if self.unplugged:
             raise OSError("The adapter was unplugged.")
-        if not self._waiting:
-            time.sleep(min(timeout_s, 0.005))
-            self._waiting = [frame for who in sorted(self.speaks) for frame in self._frames(who)]
-        return self._waiting.pop(0) if self._waiting else None
-
-    def skip(self) -> None:
-        self._waiting.clear()
+        time.sleep(min(timeout_s, 0.005))
+        return [message for who in sorted(self.speaks) for message in self._messages(who)]
 
     def close(self) -> None:
         self.closed = True

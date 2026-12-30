@@ -24,10 +24,11 @@ AgileX's usual pair shares one bus. The robot arm reports in `0x2A5` to `0x2A8`.
 reports up and sends the same values as commands (AgileX's note on `0x470`), so one adapter can be two arms:
 `piper-<serial>`, and the same with `-held`. Each of these streams is decoded on its own; a pose never mixes two.
 
-Old positions are never live. An arm needs all three joint messages under half a second old, both when its reading is made
-and when the page asks; little is allowed to wait unread, and after a stall whatever piled up is thrown away. The gripper
-goes by its own message, and is left out when that is stale or set to report an angle. Each `State` arm says its `kind`; a
-Piper's joints are degrees and its gripper millimetres.
+Old positions are never live. Each read takes everything that has arrived, with its age: the kernel's own timestamp on
+Linux, and on macOS nothing older than what a small adapter holds, which is thrown away if nobody read it for 0.1 s. A pose
+needs all three joint messages within 50 ms of each other and is good for half a second from the oldest, checked again when
+the page asks. The gripper goes by its own message, and is left out when that is stale or set to report an angle. Each
+`State` arm says its `kind`; a Piper's joints are degrees and its gripper millimetres.
 
 CAN and serial boards are searched for on their own threads, so a slow adapter can't hold up an SO-101. On macOS the
 adapter is claimed before anything is sent to it, so one that another program uses is left as it is.

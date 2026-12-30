@@ -1,8 +1,11 @@
 """CAN adapters: bytes to and from a USB one, a Linux interface, and that no message can be sent."""
 
 import errno
+import math
 import struct
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -75,8 +78,15 @@ def adapter(monkeypatch: pytest.MonkeyPatch) -> Adapter:
     return adapter
 
 
+def found(boards: UsbCanBoards, count: int = 1) -> list[Board]:
+    ends = time.monotonic() + 5
+    while len(present := boards.present()) != count and time.monotonic() < ends:
+        time.sleep(0.002)
+    return present
+
+
 def test_a_usb_adapter_is_started_heard_and_stopped(adapter: Adapter):
-    [board] = UsbCanBoards().present()
+    [board] = found(UsbCanBoards())
     assert (board, board.serial, board.kind) == (Board("piper-ABC", "usb-can:1:4"), "ABC", "piper")
     link = UsbCanBoards().open(board)
     assert adapter.sent == [
@@ -89,40 +99,68 @@ def test_a_usb_adapter_is_started_heard_and_stopped(adapter: Adapter):
     echo = bytes.fromhex("00000000" + "a6020000" + "08000000" + "1111111111111111")
     fault = bytes.fromhex("ffffffff" + "04000020" + "08000000" + "0000000000000000")
     adapter.arrives = [echo + fault + heard + heard[:7]]
-    assert link.receive(0.01) == (0x2A5, bytes(range(1, 9)))
-    assert link.receive(0.01) is None
+    assert link.receive(0.01) == [(0x2A5, bytes(range(1, 9)), 0)]
+    assert link.receive(0.01) == []
     link.close()
     assert adapter.sent[-1] == (0x41, 2, 0, 0, bytes(8))
 
 
 def test_a_usb_adapter_in_use_is_busy(adapter: Adapter):
-    [board] = UsbCanBoards().present()
+    [board] = found(UsbCanBoards())
     adapter.refusal = OSError(errno.EACCES, "Access denied")
     with pytest.raises(BoardBusyError):
         UsbCanBoards().open(board)
     assert adapter.sent == []
 
 
-def test_padded_packets_lose_nothing(adapter: Adapter):
-    [board] = UsbCanBoards().present()
+def packet(frame: int, value: int = 0) -> bytes:
+    return struct.pack("<IIBBBB8s", 0xFFFFFFFF, frame, 8, 0, 0, 0, bytes([value] * 8))
+
+
+def test_padded_packets_lose_nothing_and_all_arrive_at_once(adapter: Adapter):
+    [board] = found(UsbCanBoards())
     link = UsbCanBoards().open(board)
-    sent = [(0x2A5 + n, bytes([n] * 8)) for n in range(8)]
-    adapter.arrives = [
-        struct.pack("<IIBBBB8s", 0xFFFFFFFF, frame, 8, 0, 0, 0, data).ljust(64, b"\0") for frame, data in sent
-    ]
-    assert [link.receive(0.01) for _ in sent] == sent
-    adapter.arrives = [struct.pack("<IIBBBB8s", 0xFFFFFFFF, 0x2A5, 8, 0, 0, 0, bytes(8))] * 40
-    link.skip()
-    assert link.receive(0.01) is None
+    adapter.arrives = [packet(0x2A5 + n, n).ljust(64, b"\0") for n in range(8)]
+    assert link.receive(0.01) == [(0x2A5 + n, bytes([n] * 8), 0) for n in range(8)]
 
 
-def test_a_serial_number_is_read_once_and_a_missing_backend_is_no_adapters(
+def test_what_a_usb_adapter_held_through_a_stall_is_thrown_away(
     adapter: Adapter, monkeypatch: pytest.MonkeyPatch
 ):
+    clock = [100.0]
+    monkeypatch.setattr(can, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    link = UsbCanBoards().open(Board("piper-ABC", "usb-can:1:4", kind="piper"))
+    fault = bytes.fromhex("ffffffff" + "04000020" + "08000000" + "0000000000000000")
+    adapter.arrives = [packet(0x2A5)]
+    clock[0] += 0.05
+    assert len(link.receive(0.01)) == 1
+    adapter.arrives = [fault, packet(0x2A5), packet(0x2A6), packet(0x2A7)]
+    clock[0] += 0.2
+    assert link.receive(0.01) == []
+
+
+def test_adapters_are_named_once_apart_and_one_that_hangs_waits_alone(monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("usb.core")
+    good, slow, go_on = Adapter(), Adapter(), threading.Event()
+    slow.address = 9
+    adapters = [slow, good]
+    monkeypatch.setattr(UsbCanBoards, "_adapters", lambda self: list(adapters))
+    asked: list[Adapter] = []
+
+    def serial(adapter: Adapter) -> str:
+        asked.append(adapter)
+        if adapter is slow:
+            go_on.wait(5)
+        return "ABC"
+
+    monkeypatch.setattr(can, "_serial", serial)
     boards = UsbCanBoards()
-    assert boards.present() == boards.present()
-    adapter.serial_number = "CHANGED"
-    assert [board.id for board in boards.present()] == ["piper-ABC"]
+    assert [board.id for board in found(boards)] == ["piper-ABC"]
+    go_on.set()
+    assert [board.id for board in found(boards, 2)] == ["piper-usb-can:1:4", "piper-usb-can:1:9"]
+    adapters.remove(good)
+    assert [board.id for board in found(boards)] == ["piper-usb-can:1:9"]
+    assert len(asked) == 2
 
     def no_backend(self: UsbCanBoards) -> list[Adapter]:
         raise ValueError("No backend available")
@@ -174,7 +212,8 @@ class KernelSocket:
         self.kind = kind
         self.options: list[tuple[object, ...]] = []
         self.bound: object = None
-        self.arrives = [struct.pack("=IB3x8s", 0x2A6, 8, bytes(range(8)))]
+        self.wait = 0.0
+        self.arrives: list[tuple[int, float | None]] = []
 
     def setsockopt(self, *option: object) -> None:
         self.options.append(option)
@@ -183,15 +222,14 @@ class KernelSocket:
         self.bound = address
 
     def settimeout(self, seconds: float) -> None:
-        self.waits = True
+        self.wait = seconds
 
-    def setblocking(self, waits: bool) -> None:
-        self.waits = waits
-
-    def recv(self, size: int) -> bytes:
+    def recvmsg(self, size: int, notes: int) -> tuple[bytes, list[tuple[int, int, bytes]], int, None]:
         if not self.arrives:
-            raise TimeoutError if self.waits else BlockingIOError
-        return self.arrives.pop(0)[:size]
+            raise TimeoutError if self.wait else BlockingIOError
+        frame, at = self.arrives.pop(0)
+        note = [] if at is None else [(1, 35, struct.pack("@ll", int(at), round(at % 1 * 1e9)))]
+        return struct.pack("=IB3x8s", frame, 8, bytes(range(8)))[:size], note, 0, None
 
     def close(self) -> None:
         pass
@@ -205,36 +243,32 @@ def test_a_linux_interface_is_listened_to(tmp_path: Path, monkeypatch: pytest.Mo
         made.append(KernelSocket(*kind))
         return made[-1]
 
-    numbers = {
-        "AF_CAN": 29,
-        "SOCK_RAW": 3,
-        "CAN_RAW": 1,
-        "SOL_CAN_RAW": 101,
-        "CAN_RAW_FILTER": 1,
-        "SOL_SOCKET": 1,
-        "SO_RCVBUF": 8,
-    }
-    masks = {"CAN_SFF_MASK": 0x7FF, "CAN_EFF_FLAG": 0x80000000, "CAN_RTR_FLAG": 0x40000000}
+    numbers = {"AF_CAN": 29, "SOCK_RAW": 3, "CAN_RAW": 1, "SOL_CAN_RAW": 101, "CAN_RAW_FILTER": 1}
+    masks = {"CAN_SFF_MASK": 0x7FF, "CAN_EFF_FLAG": 0x80000000, "CAN_RTR_FLAG": 0x40000000, "SOL_SOCKET": 1}
     monkeypatch.setattr(can, "socket", SimpleNamespace(socket=make, **numbers, **masks))
+    monkeypatch.setattr(can, "time", SimpleNamespace(time=lambda: 1000.75))
     interface(tmp_path, "can0", serial="AAA")
     link = KernelCanBoards(tmp_path / "net").open(Board("AAA", "can0", kind="piper"))
     [opened] = made
     assert (opened.kind, opened.bound) == ((29, 3, 1), ("can0",))
-    [(level, option, wanted), buffer] = opened.options
-    assert buffer == (1, 8, 16_384)
-    assert (level, option) == (101, 1)
+    [(level, option, wanted), stamps] = opened.options
+    assert (level, option, stamps) == (101, 1, (1, 35, 1))
     assert isinstance(wanted, bytes)
     assert struct.pack("=II", 0x2A5, 0xC00007FF) in wanted
-    assert link.receive(0.01) == (0x2A6, bytes(range(8)))
-    assert link.receive(0.01) is None
-    opened.arrives = [bytes(16)] * 9
-    link.skip()
-    assert link.receive(0.01) is None
+    opened.arrives = [(0x2A5, 1000.25), (0x2A6, 1000.75), (0x2A7, None)]
+    heard = link.receive(0.01)
+    assert [(message.frame, message.age_s) for message in heard] == [
+        (0x2A5, 0.5),
+        (0x2A6, 0),
+        (0x2A7, math.inf),
+    ]
+    assert heard[0].data == bytes(range(8))
+    assert link.receive(0.01) == []
 
 
 def test_nothing_can_send_a_message():
     for link in (can._KernelLink, can._UsbCanLink):
-        assert [name for name in vars(link) if not name.startswith("_")] == ["receive", "skip", "close"]
+        assert [name for name in vars(link) if not name.startswith("_")] == ["receive", "close"]
     source = Path(can.__file__).read_text(encoding="utf-8")
     assert ".send" not in source
     assert ".write(" not in source

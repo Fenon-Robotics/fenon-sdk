@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 from fenon._workstation import rig as rig_module
-from fenon._workstation.can import BoardDownError, CanLink
+from fenon._workstation.can import BoardDownError, CanLink, CanMessage
 from fenon._workstation.config import WorkstationLimits
-from fenon._workstation.piper import PIPER_JOINTS, PiperBus
+from fenon._workstation.piper import PIPER_JOINTS, PiperBus, PiperPose
 from fenon._workstation.ports import Board, BoardBusyError, NoBoards
 from fenon._workstation.pretend import PretendArm, PretendPiperPair
 from fenon._workstation.rig import ArmReading, Rig
@@ -21,29 +21,32 @@ ADAPTER = Board("C1", "can0", "C1", kind="piper")
 POSE: dict[str, float] = dict(zip(PIPER_JOINTS, (10.5, 90.0, -45.25, 0.0, -12.345, 170.0, 35.0), strict=True))
 
 
+def say(bus: PiperBus, first: int, value: int, at: float = 1.0) -> None:
+    for part in range(3):
+        bus.take(first + part, struct.pack(">ii", value, value), at)
+
+
+def joints(pose: PiperPose | None) -> dict[str, float]:
+    assert pose is not None
+    return pose.joints
+
+
 def test_the_documented_messages_become_degrees_and_millimetres():
     bus = PiperBus()
+    bus.take(0x2A8, struct.pack(">ihBB", 35000, 0, 0, 0), 1.0)
     bus.take(0x2A5, bytes.fromhex("00002904" + "00015f90"), 1.0)
     bus.take(0x2A6, bytes.fromhex("ffff4f3e" + "00000000"), 1.0)
     assert bus.robot(1.0) is None
     bus.take(0x2A7, struct.pack(">ii", -12345, 170000), 1.0)
-    bus.take(0x2A8, struct.pack(">ihBB", 35000, 0, 0, 0), 1.0)
-    assert bus.robot(1.0) == POSE
+    assert joints(bus.robot(1.0)) == POSE
     assert bus.held(1.0) is None
-
-
-def say(bus: PiperBus, first: int, value: int, now: float = 1.0) -> None:
-    for part in range(3):
-        bus.take(first + part, struct.pack(">ii", value, value), now)
 
 
 @pytest.mark.parametrize("offset", [0x00, 0x10, 0x20])
 def test_commands_come_from_the_held_arm_wherever_they_are(offset: int):
     bus = PiperBus()
     say(bus, 0x155 + offset, 7000)
-    held = bus.held(1.0)
-    assert held is not None
-    assert set(held.values()) == {7}
+    assert set(joints(bus.held(1.0)).values()) == {7}
     assert bus.robot(1.0) is None
 
 
@@ -53,10 +56,7 @@ def test_reports_that_are_moved_up_are_the_held_arms_own(offset: int):
     say(bus, 0x2A5, 1000)
     say(bus, 0x155, 2000)
     say(bus, 0x2A5 + offset, 3000)
-    robot, held = bus.robot(1.0), bus.held(1.0)
-    assert robot is not None
-    assert held is not None
-    assert (robot["joint_1"], held["joint_1"]) == (1, 3)
+    assert (joints(bus.robot(1.0))["joint_1"], joints(bus.held(1.0))["joint_1"]) == (1, 3)
 
 
 def test_a_pose_is_never_made_of_two_streams():
@@ -67,20 +67,36 @@ def test_a_pose_is_never_made_of_two_streams():
     assert (bus.robot(1.0), bus.held(1.0)) == (None, None)
 
 
-def test_a_gripper_that_went_quiet_or_reports_an_angle_is_left_out():
+@pytest.mark.parametrize("lost", [0, 1, 2])
+def test_a_lost_message_never_joins_ones_far_apart(lost: int):
     bus = PiperBus()
-    say(bus, 0x2A5, 0)
-    bus.take(0x2A8, struct.pack(">ihBB", 35000, 0, 0, 0), 1.0)
-    assert (bus.robot(1.0) or {}).get("gripper") == 35
-    say(bus, 0x2A5, 0, 2.0)
-    assert set(bus.robot(2.0) or {}) == set(PIPER_JOINTS) - {"gripper"}
-    bus.take(0x2A8, struct.pack(">ihBB", 35000, 0, 0, 1), 2.0)
-    assert "gripper" not in (bus.robot(2.0) or {})
-    say(bus, 0x155, 0, 2.0)
-    bus.take(0x159, struct.pack(">ihBB", 35000, 0, 5, 0), 2.0)
-    assert "gripper" not in (bus.held(2.0) or {})
-    bus.take(0x159, struct.pack(">ihBB", 35000, 0, 1, 0), 2.0)
-    assert (bus.held(2.0) or {}).get("gripper") == 35
+    spreads: list[float] = []
+    for moment in range(1, 60):
+        for part in range(3):
+            if moment % 5 or part != lost:
+                bus.take(0x2A5 + part, struct.pack(">ii", moment * 5, moment * 5), moment * 0.005)
+        pose = bus.robot(moment * 0.005)
+        if pose is not None:
+            spreads.append(max(pose.joints.values()) - min(pose.joints.values()))
+    assert len(spreads) > 50
+    assert max(spreads) <= 0.05
+
+
+def test_messages_too_far_apart_are_no_pose():
+    bus = PiperBus()
+    for part, at in enumerate((1.0, 1.01, 1.2)):
+        bus.take(0x2A5 + part, bytes(8), at)
+    assert bus.robot(1.2) is None
+
+
+def test_a_pose_is_good_for_half_a_second_from_its_oldest_message():
+    bus = PiperBus()
+    for part, at in enumerate((1.0, 1.01, 1.02)):
+        bus.take(0x2A5 + part, bytes(8), at)
+    pose = bus.robot(1.49)
+    assert pose is not None
+    assert pose.good_until == pytest.approx(1.5)
+    assert bus.robot(1.51) is None
 
 
 def test_other_and_damaged_messages_mean_nothing():
@@ -92,14 +108,23 @@ def test_other_and_damaged_messages_mean_nothing():
     assert (bus.robot(1.0), bus.held(1.0)) == (None, None)
 
 
-def test_one_joint_message_gone_quiet_is_enough_to_stop_believing_the_rest():
+def test_a_gripper_that_went_quiet_or_reports_an_angle_is_left_out_at_once():
     bus = PiperBus()
-    for part in range(3):
-        bus.take(0x2A5 + part, bytes(8), 1.0)
-    bus.take(0x2A5, bytes(8), 2.0)
-    bus.take(0x2A6, bytes(8), 2.0)
-    assert bus.robot(1.4) is not None
-    assert bus.robot(2.0) is None
+    say(bus, 0x2A5, 0)
+    bus.take(0x2A8, struct.pack(">ihBB", 35000, 0, 0, 0), 0.8)
+    pose = bus.robot(1.0)
+    assert joints(pose)["gripper"] == 35
+    assert pose is not None
+    assert pose.good_until == pytest.approx(1.3)
+    assert "gripper" not in joints(bus.robot(1.4))
+    bus.take(0x2A8, struct.pack(">ihBB", 35000, 0, 0, 0), 1.4)
+    assert "gripper" in joints(bus.robot(1.4))
+    bus.take(0x2A8, struct.pack(">ihBB", 35000, 0, 0, 1), 1.4)
+    assert "gripper" not in joints(bus.robot(1.4))
+    say(bus, 0x155, 0)
+    for status, is_opening in ((1, True), (5, False), (3, True), (7, False)):
+        bus.take(0x159, struct.pack(">ihBB", 35000, 0, status, 0), 1.0)
+        assert ("gripper" in joints(bus.held(1.0))) == is_opening
 
 
 class Adapters:
@@ -157,8 +182,8 @@ def statuses(arms: list[ArmReading]) -> dict[str, str]:
 
 def test_a_pair_on_one_adapter_is_two_arms(adapters: Adapters, rig: Rig):
     pair(adapters, "robot", "held")
-    arms = until(rig, lambda arms: statuses(arms) == {"C1": "ready", "C1-held": "ready"})
-    assert [arm.joints for arm in arms] == [POSE, POSE]
+    arms = until(rig, lambda arms: [arm.joints for arm in arms] == [POSE, POSE])
+    assert statuses(arms) == {"C1": "ready", "C1-held": "ready"}
     assert {arm.kind for arm in arms} == {"piper"}
     assert not any(arm.can_calibrate or arm.moved for arm in arms)
     assert describe(arms[0]) == "Arm C1: Piper connected"
@@ -225,42 +250,41 @@ def test_a_failing_adapter_keeps_the_arm_it_knew(adapters: Adapters, rig: Rig):
     until(rig, lambda arms: statuses(arms) == {"C1-held": "silent"})
 
 
-class Backlog:
-    def __init__(self) -> None:
-        self.waiting = [frame for _ in range(500) for frame in self.moment()]
-        self.stall = threading.Event()
-        self.skipped = 0
+def test_a_known_arm_that_says_nothing_after_a_reopen_stays_silent(adapters: Adapters, rig: Rig):
+    link = pair(adapters, "robot", "held")
+    until(rig, lambda arms: statuses(arms) == {"C1": "ready", "C1-held": "ready"})
+    pair(adapters, "robot")
+    link.unplugged = True
+    until(rig, lambda arms: link.closed and statuses(arms) == {"C1": "ready", "C1-held": "silent"})
 
-    def moment(self) -> list[tuple[int, bytes]]:
-        return [(0x2A5 + part, bytes(8)) for part in range(3)]
 
-    def receive(self, timeout_s: float) -> tuple[int, bytes] | None:
-        if len(self.waiting) == 1400:
-            time.sleep(0.4)
-            self.stall.set()
-        if self.waiting:
-            return self.waiting.pop(0)
-        time.sleep(timeout_s)
-        return None
+class Late:
+    def __init__(self, age_s: float) -> None:
+        self.age_s = age_s
+        self.calls = 0
 
-    def skip(self) -> None:
-        self.skipped += len(self.waiting)
-        self.waiting.clear()
+    def receive(self, timeout_s: float) -> list[CanMessage]:
+        self.calls += 1
+        time.sleep(0.001)
+        return [CanMessage(0x2A5 + part, bytes(8), self.age_s) for part in range(3)]
 
     def close(self) -> None:
         pass
 
 
-def test_what_piled_up_during_a_stall_is_never_shown_as_live(adapters: Adapters, rig: Rig):
-    link = Backlog()
+def test_messages_that_waited_too_long_are_never_live(adapters: Adapters, rig: Rig):
+    link = Late(age_s=0.11)
     adapters.links[ADAPTER] = link
-    assert link.stall.wait(5)
-    time.sleep(0.15)
-    assert link.skipped > 1000
-    ends = time.monotonic() + 0.3
-    while time.monotonic() < ends:
-        assert set(statuses(rig.arms()).values()) <= {"silent"}
-        time.sleep(0.002)
+    until(rig, lambda arms: link.calls > 50 and statuses(arms) == {"C1": "silent"})
+
+
+def test_an_unfinished_calibration_is_never_put_on_a_piper(adapters: Adapters, rig: Rig, tmp_path: Path):
+    (tmp_path / "pending").mkdir()
+    (tmp_path / "pending" / "C1.json").write_text("{}")
+    adapters.links[Board("piper-C1", "can0", "C1", kind="piper")] = pair(adapters, "robot")
+    del adapters.links[ADAPTER]
+    arms = until(rig, lambda arms: statuses(arms) == {"C1": "silent", "piper-C1": "ready"})
+    assert [arm.unfinished for arm in arms] == [True, False]
 
 
 def test_a_reader_that_hangs_does_not_leave_its_pose_live(adapters: Adapters, rig: Rig):

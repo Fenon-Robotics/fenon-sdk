@@ -37,7 +37,7 @@ from .calibration import ENDED, Calibration, CalibrationState, arm_named, unfini
 from .can import BoardDownError, CanBoards, NoCanBoards
 from .config import WORKSTATION_LIMITS
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, MotorBus, MotorSilentError
-from .piper import PiperBus
+from .piper import PiperBus, PiperPose
 from .ports import ArmKind, Board, BoardBusyError, BoardForbiddenError, Boards, PresentBoards
 
 CalibrationAction = Literal["start", "set_middle", "save", "cancel"]
@@ -58,6 +58,7 @@ class ArmReading:
     calibration: CalibrationState | None = None
     can_calibrate: bool = False
     unfinished: bool = False
+    good_until: float | None = None
 
 
 @dataclass
@@ -81,13 +82,13 @@ class _Reader:
     board: Board
     reading: ArmReading
     extra: tuple[ArmReading, ...] = ()
-    good_until: float | None = None
+    pipers: tuple[_Piper, _Piper] | None = None
 
-    def readings(self, now: float) -> tuple[ArmReading, ...]:
-        known = (self.reading, *self.extra)
-        if self.good_until is None or now <= self.good_until:
-            return known
-        return tuple(_quiet(reading, "silent") for reading in known)
+    def readings(self, now: float) -> list[ArmReading]:
+        return [
+            reading if reading.good_until is None or now <= reading.good_until else _quiet(reading, "silent")
+            for reading in (self.reading, *self.extra)
+        ]
 
     stop: Event = field(default_factory=Event)
     thread: Thread | None = None
@@ -125,13 +126,13 @@ class Rig:
 
     def close(self) -> None:
         self._stop.set()
-        for search in self._searches:
-            search.join(WORKSTATION_LIMITS.stop_timeout_s)
         with self._lock:
             readers = [*self._readers.values(), *self._leaving]
             self._readers.clear()
             for reader in readers:
                 reader.stop.set()
+        for search in self._searches:
+            search.join(WORKSTATION_LIMITS.stop_timeout_s)
         for reader in readers:
             if reader.thread is not None:
                 reader.thread.join(WORKSTATION_LIMITS.stop_timeout_s)
@@ -158,7 +159,7 @@ class Rig:
             fits = [
                 reader.board.id
                 for reader in self._readers.values()
-                if reader.board.is_known_again and reader.board.id == arm_named(name)
+                if reader.board.id == arm_named(name) and reader.board.can_be_calibrated
             ]
             found.add(fits[0] if len(fits) == 1 else arm_named(name))
         return {arm for arm in found if arm not in self._attempts or not self._attempts[arm].explains_record}
@@ -232,17 +233,14 @@ class Rig:
             self._report_quiet(reader, "silent")
             self._end_attempt(reader)
 
-    def _report(
-        self, reader: _Reader, reading: ArmReading, *extra: ArmReading, good_until: float | None = None
-    ) -> None:
+    def _report(self, reader: _Reader, reading: ArmReading, *extra: ArmReading) -> None:
         with self._lock:
-            reader.reading, reader.extra, reader.good_until = reading, extra, good_until
+            reader.reading, reader.extra = reading, extra
 
     def _report_quiet(self, reader: _Reader, status: ArmStatus) -> None:
         with self._lock:
             reader.reading = _quiet(reader.reading, status)
             reader.extra = tuple(_quiet(reading, status) for reading in reader.extra)
-            reader.good_until = None
 
     def _listen(self, reader: _Reader) -> None:
         try:
@@ -256,29 +254,26 @@ class Rig:
         except OSError:
             self._report_quiet(reader, "silent")
             return
-        waiting = ArmReading(reader.board.id, reader.board.device, "silent", "piper")
-        bus, robot, held = PiperBus(), _Piper(waiting), _Piper(replace(waiting, id=f"{waiting.id}-held"))
-        limits = WORKSTATION_LIMITS
-        started = due = last = self._monotonic()
+        if reader.pipers is None:
+            waiting = ArmReading(reader.board.id, reader.board.device, "silent", "piper")
+            reader.pipers = _Piper(waiting), _Piper(replace(waiting, id=f"{waiting.id}-held"))
+        robot, held = reader.pipers
+        bus = PiperBus()
+        started = self._monotonic()
         try:
             while not reader.stop.is_set():
-                frame = link.receive(limits.read_period_s)
+                messages = link.receive(WORKSTATION_LIMITS.read_period_s)
                 now = self._monotonic()
-                if now - last > limits.read_period_s + limits.can_stall_s:
-                    link.skip()
-                    frame, now = None, self._monotonic()
-                last = now
-                if frame is not None:
-                    bus.take(*frame, now)
-                if now < due:
-                    continue
-                due = now + limits.read_period_s
+                for frame, data, age_s in messages:
+                    bus.take(frame, data, now - age_s)
                 known = [robot.reading(bus.robot(now), now), held.reading(bus.held(now), now)]
                 heard = [reading for reading in known if reading is not None]
                 if heard:
-                    self._report(reader, *heard, good_until=now + limits.can_silence_s)
-                elif now - started > limits.can_silence_s:
+                    self._report(reader, *heard)
+                elif now - started > WORKSTATION_LIMITS.can_silence_s:
                     self._report_quiet(reader, "silent")
+                if messages:
+                    reader.stop.wait(WORKSTATION_LIMITS.read_period_s)
         except OSError:
             self._report_quiet(reader, "silent")
         finally:
@@ -316,7 +311,7 @@ class Rig:
         if set(models) != {SO101_MODEL_NUMBER}:
             self._report(reader, replace(ready, status="unsupported", motor_models=models))
             return
-        ready = replace(ready, can_calibrate=reader.board.is_known_again)
+        ready = replace(ready, can_calibrate=reader.board.can_be_calibrated)
         ready = replace(ready, gripper_range=bus.measured_range(SO101_JOINTS["gripper"]))
         history: deque[tuple[float, dict[str, int]]] = deque()
         while not reader.stop.is_set():
@@ -373,7 +368,7 @@ def _next(actions: SimpleQueue[CalibrationAction]) -> CalibrationAction | None:
 
 
 def _quiet(reading: ArmReading, status: ArmStatus) -> ArmReading:
-    return replace(reading, status=status, joints=None, moved=False)
+    return replace(reading, status=status, joints=None, moved=False, good_until=None)
 
 
 class _Piper:
@@ -382,12 +377,12 @@ class _Piper:
         self._was_heard = False
         self._history: deque[tuple[float, dict[str, float]]] = deque()
 
-    def reading(self, joints: dict[str, float] | None, now: float) -> ArmReading | None:
-        if joints is None:
+    def reading(self, pose: PiperPose | None, now: float) -> ArmReading | None:
+        if pose is None:
             self._history.clear()
             return self._waiting if self._was_heard else None
         self._was_heard = True
-        self._history.append((now, joints))
+        self._history.append((now, pose.joints))
         while now - self._history[0][0] > WORKSTATION_LIMITS.moved_window_s:
             self._history.popleft()
         first = self._history[0][1]
@@ -396,7 +391,9 @@ class _Piper:
             for _, seen in self._history
             for name in first.keys() & seen.keys()
         )
-        return replace(self._waiting, status="ready", joints=joints, moved=moved)
+        return replace(
+            self._waiting, status="ready", joints=pose.joints, moved=moved, good_until=pose.good_until
+        )
 
 
 def _moved(readings: list[dict[str, int]]) -> bool:

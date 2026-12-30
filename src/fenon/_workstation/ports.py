@@ -45,8 +45,8 @@ class Board:
     kind: ArmKind = field(default="so101", compare=False)
 
     @property
-    def is_known_again(self) -> bool:
-        return self.serial is not None and self.id == self.serial
+    def can_be_calibrated(self) -> bool:
+        return self.kind == "so101" and self.serial is not None and self.id == self.serial
 
 
 class BoardBusyError(OSError):
