@@ -115,7 +115,7 @@ class UsbBoards:
 
         program = _program_using(board.device)
         if program is not None:
-            raise BoardBusyError(program)
+            raise BoardBusyError(program or None)
         try:
             port = serial.Serial(
                 board.device,
@@ -148,10 +148,14 @@ def _program_in_proc(device: str, proc: str) -> str | None:
     for link in glob.iglob(f"{proc}/[0-9]*/fd/*"):
         process = Path(link).parents[1]
         try:
-            if process.name != str(os.getpid()) and os.readlink(link) == opened:
-                return (process / "comm").read_text().strip()
+            if process.name == str(os.getpid()) or os.readlink(link) != opened:
+                continue
         except OSError:
             continue
+        try:
+            return (process / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
     return None
 
 

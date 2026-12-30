@@ -96,16 +96,20 @@ def test_a_board_is_left_alone_when_its_user_is_unknown(monkeypatch: pytest.Monk
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows needs rights to make symlinks")
-def test_linux_names_the_program_from_proc(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("name", "says"), [(b"python3.12\n", "python3.12"), (b"caf\xc3\n", "caf\ufffd"), (None, "")]
+)
+def test_linux_finds_the_program_in_proc(tmp_path: Path, name: bytes | None, says: str):
     device = tmp_path / "ttyACM0"
     device.touch()
-    for process, name, opened in ((os.getpid(), "fenon", device), (42, "python3.12", device)):
+    for process, comm in ((os.getpid(), b"fenon\n"), (42, name)):
         files = tmp_path / "proc" / str(process) / "fd"
         files.mkdir(parents=True)
-        (files / "3").symlink_to(opened)
-        (files.parent / "comm").write_text(f"{name}\n")
+        (files / "3").symlink_to(device)
+        if comm is not None:
+            (files.parent / "comm").write_bytes(comm)
     program = ports._program_in_proc
-    assert program(str(device), str(tmp_path / "proc")) == "python3.12"
+    assert program(str(device), str(tmp_path / "proc")) == says
     assert program(str(tmp_path / "ttyACM1"), str(tmp_path / "proc")) is None
 
 
