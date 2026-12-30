@@ -99,7 +99,7 @@ def test_a_usb_adapter_is_started_heard_and_stopped(adapter: Adapter):
     echo = bytes.fromhex("00000000" + "a6020000" + "08000000" + "1111111111111111")
     fault = bytes.fromhex("ffffffff" + "04000020" + "08000000" + "0000000000000000")
     adapter.arrives = [echo + fault + heard + heard[:7]]
-    assert link.receive(0.01) == [(0x2A5, bytes(range(1, 9)), 0)]
+    assert [message[:2] for message in link.receive(0.01)] == [(0x2A5, bytes(range(1, 9)))]
     assert link.receive(0.01) == []
     link.close()
     assert adapter.sent[-1] == (0x41, 2, 0, 0, bytes(8))
@@ -121,7 +121,8 @@ def test_padded_packets_lose_nothing_and_all_arrive_at_once(adapter: Adapter):
     [board] = found(UsbCanBoards())
     link = UsbCanBoards().open(board)
     adapter.arrives = [packet(0x2A5 + n, n).ljust(64, b"\0") for n in range(8)]
-    assert link.receive(0.01) == [(0x2A5 + n, bytes([n] * 8), 0) for n in range(8)]
+    heard = [message[:2] for message in link.receive(0.01)]
+    assert heard == [(0x2A5 + n, bytes([n] * 8)) for n in range(8)]
 
 
 def test_what_a_usb_adapter_held_through_a_stall_is_thrown_away(
@@ -137,6 +138,27 @@ def test_what_a_usb_adapter_held_through_a_stall_is_thrown_away(
     adapter.arrives = [fault, packet(0x2A5), packet(0x2A6), packet(0x2A7)]
     clock[0] += 0.2
     assert link.receive(0.01) == []
+
+
+def test_a_read_that_gets_stuck_brings_nothing_old(adapter: Adapter, monkeypatch: pytest.MonkeyPatch):
+    clock = [100.0]
+    monkeypatch.setattr(can, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    link = UsbCanBoards().open(Board("piper-ABC", "usb-can:1:4", kind="piper"))
+    adapter.arrives = [packet(0x2A5 + part) for part in range(3)] * 4
+    read, reads = adapter.read, 0
+
+    def stuck(endpoint: int, size: int, timeout: int) -> bytes:
+        nonlocal reads
+        reads += 1
+        if reads == 3:
+            clock[0] += 1
+        return read(endpoint, size, timeout)
+
+    monkeypatch.setattr(adapter, "read", stuck)
+    assert link.receive(0.01) == []
+    assert adapter.arrives == []
+    adapter.arrives = [packet(0x2A5)]
+    assert [message.at for message in link.receive(0.01)] == [101.0]
 
 
 def test_adapters_are_named_once_apart_and_one_that_hangs_waits_alone(monkeypatch: pytest.MonkeyPatch):
@@ -246,7 +268,7 @@ def test_a_linux_interface_is_listened_to(tmp_path: Path, monkeypatch: pytest.Mo
     numbers = {"AF_CAN": 29, "SOCK_RAW": 3, "CAN_RAW": 1, "SOL_CAN_RAW": 101, "CAN_RAW_FILTER": 1}
     masks = {"CAN_SFF_MASK": 0x7FF, "CAN_EFF_FLAG": 0x80000000, "CAN_RTR_FLAG": 0x40000000, "SOL_SOCKET": 1}
     monkeypatch.setattr(can, "socket", SimpleNamespace(socket=make, **numbers, **masks))
-    monkeypatch.setattr(can, "time", SimpleNamespace(time=lambda: 1000.75))
+    monkeypatch.setattr(can, "time", SimpleNamespace(time=lambda: 1000.75, monotonic=lambda: 50.0))
     interface(tmp_path, "can0", serial="AAA")
     link = KernelCanBoards(tmp_path / "net").open(Board("AAA", "can0", kind="piper"))
     [opened] = made
@@ -257,11 +279,8 @@ def test_a_linux_interface_is_listened_to(tmp_path: Path, monkeypatch: pytest.Mo
     assert struct.pack("=II", 0x2A5, 0xC00007FF) in wanted
     opened.arrives = [(0x2A5, 1000.25), (0x2A6, 1000.75), (0x2A7, None)]
     heard = link.receive(0.01)
-    assert [(message.frame, message.age_s) for message in heard] == [
-        (0x2A5, 0.5),
-        (0x2A6, 0),
-        (0x2A7, math.inf),
-    ]
+    came = {message.frame: message.at for message in heard}
+    assert came == {0x2A5: 49.5, 0x2A6: 50.0, 0x2A7: -math.inf}
     assert heard[0].data == bytes(range(8))
     assert link.receive(0.01) == []
 

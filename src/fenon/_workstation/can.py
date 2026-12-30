@@ -3,9 +3,10 @@
 Nothing here can send a CAN message: a link only listens. The adapter does acknowledge what it hears, as every
 node on a CAN bus must, or an arm alone with it would never get a message through.
 
-``receive`` returns everything that has arrived, each message with its age, so a reader that fell behind is
-up to date after one call. Linux says when each message came. A USB adapter doesn't, but holds only a few;
-when nobody has read it for a while, what it holds is thrown away.
+``receive`` returns everything that has arrived, each message with the moment it came (``time.monotonic``),
+so a reader that fell behind is up to date after one call. Linux says when each message came. A USB adapter
+doesn't, but holds only a few; when nobody has read it for a while, or a read itself got stuck, what it holds
+is thrown away.
 
 On Linux the kernel owns the adapter as a network interface that only an administrator can switch on, so one
 that is off is a ``BoardDownError`` naming it. On macOS there is no driver, so this speaks to the adapter over
@@ -37,7 +38,7 @@ from .ports import Board, BoardBusyError
 class CanMessage(NamedTuple):
     frame: int
     data: bytes
-    age_s: float
+    at: float
 
 
 class CanLink(Protocol):
@@ -145,7 +146,7 @@ class _KernelLink:
                 self._socket.settimeout(wait)
                 raw, notes, _, _ = self._socket.recvmsg(_FRAME.size, _NOTE_SPACE)
                 frame, length, data = _FRAME.unpack(raw)
-                heard.append(CanMessage(frame, data[:length], _age(notes)))
+                heard.append(CanMessage(frame, data[:length], _came_at(notes)))
                 wait = 0
         return heard
 
@@ -153,12 +154,13 @@ class _KernelLink:
         self._socket.close()
 
 
-def _age(notes: Iterable[tuple[int, int, bytes]]) -> float:
+def _came_at(notes: Iterable[tuple[int, int, bytes]]) -> float:
+    now, clock = time.monotonic(), time.time()
     for _, kind, value in notes:
         if kind == _SO_TIMESTAMPNS and len(value) >= _TIMESPEC.size:
             seconds, nanoseconds = _TIMESPEC.unpack_from(value)
-            return max(0.0, time.time() - seconds - nanoseconds / 1e9)
-    return math.inf
+            return now - max(0.0, clock - seconds - nanoseconds / 1e9)
+    return -math.inf
 
 
 _ADAPTERS = frozenset({(0x1D50, 0x606F), (0x1209, 0x2323), (0x1209, 0xCA01), (0x16D0, 0x10B8)})
@@ -295,14 +297,25 @@ class _UsbCanLink:
         if started - self._read_at > WORKSTATION_LIMITS.can_stall_s:
             self._throw_away(started)
         heard: list[CanMessage] = []
-        packet = self._packet(max(_NOTHING_MS, int(timeout_s * 1000)))
-        until = time.monotonic() + WORKSTATION_LIMITS.can_catch_up_s
-        while packet is not None:
+        timeout_ms = max(_NOTHING_MS, int(timeout_s * 1000))
+        until = started + timeout_s + WORKSTATION_LIMITS.can_catch_up_s
+        while True:
+            before = time.monotonic()
+            packet = self._packet(timeout_ms)
+            now = time.monotonic()
+            if now - before > timeout_ms / 1000 + WORKSTATION_LIMITS.can_stall_s:
+                heard.clear()
+                self._throw_away(now)
+                break
+            if packet is None:
+                break
             whole = len(packet) - len(packet) % _HOST_FRAME.size
             for echo, frame, length, _, _, _, data in _HOST_FRAME.iter_unpack(packet[:whole]):
                 if echo == _RECEIVED and not frame & _SPECIAL_FRAME:
-                    heard.append(CanMessage(frame, data[:length], 0.0))
-            packet = self._packet(_NOTHING_MS) if time.monotonic() < until else None
+                    heard.append(CanMessage(frame, data[:length], before))
+            if now > until:
+                break
+            timeout_ms = _NOTHING_MS
         self._read_at = time.monotonic()
         return heard
 

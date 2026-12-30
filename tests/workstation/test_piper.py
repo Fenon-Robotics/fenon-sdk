@@ -266,7 +266,7 @@ class Late:
     def receive(self, timeout_s: float) -> list[CanMessage]:
         self.calls += 1
         time.sleep(0.001)
-        return [CanMessage(0x2A5 + part, bytes(8), self.age_s) for part in range(3)]
+        return [CanMessage(0x2A5 + part, bytes(8), time.monotonic() - self.age_s) for part in range(3)]
 
     def close(self) -> None:
         pass

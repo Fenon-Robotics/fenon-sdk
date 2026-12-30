@@ -152,10 +152,11 @@ class PretendPiperPair:
 
     def _messages(self, who: str) -> list[CanMessage]:
         values = [round(value * 1000) for value in self._angles(who).values()]
+        now = time.monotonic()
         joints, gripper = (0x2A5, 0x2A8) if who == "robot" else (0x155, 0x159)
         pairs = [struct.pack(">ii", *values[at : at + 2]) for at in (0, 2, 4)]
-        moves = [CanMessage(joints + part, data, 0.0) for part, data in enumerate(pairs)]
-        return [*moves, CanMessage(gripper, struct.pack(">ihBB", values[6], 0, 0, 0), 0.0)]
+        moves = [CanMessage(joints + part, data, now) for part, data in enumerate(pairs)]
+        return [*moves, CanMessage(gripper, struct.pack(">ihBB", values[6], 0, 0, 0), now)]
 
     def receive(self, timeout_s: float) -> list[CanMessage]:
         if self.before_receive is not None:

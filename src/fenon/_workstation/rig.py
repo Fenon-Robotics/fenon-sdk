@@ -264,8 +264,8 @@ class Rig:
             while not reader.stop.is_set():
                 messages = link.receive(WORKSTATION_LIMITS.read_period_s)
                 now = self._monotonic()
-                for frame, data, age_s in messages:
-                    bus.take(frame, data, now - age_s)
+                for message in messages:
+                    bus.take(*message)
                 known = [robot.reading(bus.robot(now), now), held.reading(bus.held(now), now)]
                 heard = [reading for reading in known if reading is not None]
                 if heard:
