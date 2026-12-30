@@ -64,7 +64,11 @@ def test_a_measured_range_is_read_from_the_motors_own_limits():
     assert link.sent == [bytes.fromhex("ffff0604020902e8"), bytes.fromhex("ffff0604020b02e6")]
 
 
-@pytest.mark.parametrize("limits", [(0, 4095), (0, 0), (2500, 1500)], ids=["whole turn", "none", "reversed"])
+@pytest.mark.parametrize(
+    "limits",
+    [(0, 4095), (0, 0), (2500, 1500), (0, 65535)],
+    ids=["whole turn", "none", "reversed", "past a turn"],
+)
 def test_limits_calibration_did_not_write_are_no_range(limits: tuple[int, int]):
     arm = PretendArm()
     arm.gripper_range = limits

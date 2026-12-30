@@ -84,7 +84,8 @@ class MotorBus:
 
     def measured_range(self, motor: int) -> tuple[int, int] | None:
         low, high = self._read(motor, _MIN_POSITION), self._read(motor, _MAX_POSITION)
-        return (low, high) if low < high and (low, high) != (0, TICKS_PER_TURN - 1) else None
+        last = TICKS_PER_TURN - 1
+        return (low, high) if low < high <= last and (low, high) != (0, last) else None
 
     def close(self) -> None:
         self._link.close()

@@ -15,8 +15,9 @@ support the device exchange before users can sign in with it.
 ## 2026-12-30 The gripper's range comes from its own motor
 
 Decision: each arm's `State` carries `gripper_range`, the closed and open ticks held in the gripper motor's minimum and
-maximum position limits (registers 9 and 11), or `null` when they are the factory's whole turn. It is read once each time
-an arm starts answering. `LINK_VERSION` stays 1: an older page ignores the field.
+maximum position limits (registers 9 and 11), or `null` when they are the factory's whole turn, equal, reversed or past
+4095. It is read once each time an arm starts answering, so a new calibration shows after the arm reconnects, stops
+answering for a moment, or the command restarts. `LINK_VERSION` stays 1: an older page ignores the field.
 
 Reason: grippers are mounted at different angles, so one fixed range drew some jaws through each other (first office check
 on real arms). LeRobot's calibration writes the range it measured into the motors, so nobody has to type it or find a file.
