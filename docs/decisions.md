@@ -16,18 +16,27 @@ support the device exchange before users can sign in with it.
 
 Decision: `calibration.py` follows LeRobot's steps (middle pose, then every joint end to end) but works the values out
 from readings. LeRobot resets the offsets as soon as the middle pose is set; here only the motors' torque is switched off
-until the person saves. Saving keeps the old values in `~/.config/fenon/calibration/previous/`, writes each motor, checks
-that the position it then reports moved by exactly the new offset, reads every value back, and puts the old ones back if
-anything differs. The result is also a file in LeRobot's format, `~/.config/fenon/calibration/<arm>.json`.
+until the person saves. The rules of a save:
 
-Reason: a cancelled calibration, a closed page or a pulled cable must not leave an arm half calibrated. One of Hiwonder's
-register tables disagrees with LeRobot about 0x1F, the offset; the position check settles it on the arm itself.
+1. The old values go into `~/.config/fenon/calibration/previous/` and a record in `pending/` before the first write. The
+   record goes when the arm holds one whole calibration, so a save cut short is found on the next run.
+2. Every write is read back; a reply alone proves nothing, and a lost one is harmless.
+3. Each motor gets a trial offset 500 ticks away first, and its position must move by exactly that. This settles on the arm
+   itself what one of Hiwonder's register tables disputes: what 0x1F does.
+4. If anything differs, every motor gets its old values back. How it ended is `saved`, `unwritten`, `restored` or
+   `unfinished`, and the last is kept until someone has seen it.
+5. A page names its attempt, and only that ID can steer it. Leaving cancels it at once unless the save has begun; then it
+   runs to its end, and Ctrl-C waits for it.
+
+The result is also a file in LeRobot's format, `~/.config/fenon/calibration/<arm>.json`. The operating mode isn't touched.
+
+Reason: a cancelled calibration, a closed page or a pulled cable must not leave an arm half calibrated without saying so.
 
 Rejected: LeRobot's order (leaves new offsets with no ranges when cancelled); depending on LeRobot (about 3 GB on Linux);
-switching torque back on afterwards (the arm would jump to its last goal).
+switching torque back on afterwards (the arm would jump to its last goal); restoring by itself on the next run (it would
+write to an arm nobody asked it to touch).
 
-Limits: a cable pulled during the second or so of saving can leave some motors with new values. The program then says the
-old ones aren't back, and the file keeps them. Tried on pretend arms only.
+Limits: tried on pretend arms only.
 
 ## 2026-12-30 The gripper's range comes from its own motor
 

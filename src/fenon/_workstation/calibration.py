@@ -1,13 +1,15 @@
 """Calibrates one SO-101 arm in LeRobot's steps, and is the only code here that writes to a motor.
 
 The person holds the arm in its middle pose, then moves each joint from end to end. Everything is worked out
-from readings, so nothing about the arm's calibration changes before ``save``; until then the motors are only
-switched off, which lets the arm drop. A motor reports ``encoder - homing offset``, so positions are followed
-as encoder ticks and shown as they will read afterwards: 2047 in the middle pose.
+from readings, so nothing the motors store changes before ``save``; until then they are only switched off,
+which lets the arm drop. A motor reports ``encoder - homing offset``. Travel is followed from the middle pose,
+reading by reading, so a joint may pass the encoder's zero.
 
-``save`` first keeps the old values in a file. It then checks each motor's new offset against the position the
-motor reports, reads every value back, and puts all the old ones back if any differs. That check also covers a
-motor make whose offset register behaves differently from Feetech's.
+``save`` first writes the old values to a file and to a pending record, which stays until the arm holds one
+whole calibration again: a save cut short by a cable, a crash or a second Ctrl-C is found the next time the
+arm is seen. Every write is read back, because its reply can be lost. Before a motor gets its new offset it
+gets a trial one, and its position has to move by exactly that, so a make that uses the register another way
+is caught. If anything differs, every motor gets its old values back.
 """
 
 from __future__ import annotations
@@ -15,13 +17,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
 from .config import WORKSTATION_LIMITS
-from .motors import SO101_JOINTS, TICKS_PER_TURN, MotorBus, MotorSilentError, packet, reply_data
+from .motors import SO101_JOINTS, TICKS_PER_TURN, MotorBus, MotorSilentError, packet
 
 FULL_TURN_JOINT = "wrist_roll"
 _MIDDLE = TICKS_PER_TURN // 2 - 1
@@ -31,17 +34,13 @@ _WRITE = 0x03
 _MIN_POSITION = 9
 _MAX_POSITION = 11
 _HOMING_OFFSET = 31
-_OPERATING_MODE = 33
 _TORQUE = 40
 _LOCK = 55
 _OFFSET_SIGN = 1 << 11
-_POSITION_MODE = 0
+_FURTHEST_OFFSET = _OFFSET_SIGN - 1
 
-Step = Literal["middle", "range", "saved", "failed"]
-
-
-class CalibrationRefusedError(Exception):
-    pass
+Step = Literal["middle", "range", "saved", "unwritten", "restored", "unfinished"]
+ENDED: tuple[Step, ...] = ("saved", "unwritten", "restored", "unfinished")
 
 
 @dataclass(frozen=True)
@@ -55,154 +54,194 @@ class JointCalibration:
 
 @dataclass(frozen=True)
 class CalibrationState:
+    attempt: str
     step: Step
     ranges: dict[str, tuple[int, int]]
-    too_short: tuple[str, ...] = ()
-    restored: bool | None = None
+    short: tuple[str, ...] = ()
+    past_turn: tuple[str, ...] = ()
 
 
 class CalibrationBus:
     def __init__(self, bus: MotorBus) -> None:
         self._bus = bus
 
-    def _write(self, motor: int, address: int, size: int, value: int) -> None:
+    def _set(self, motor: int, address: int, size: int, value: int) -> None:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
-            reply = self._bus.exchange(packet(motor, _WRITE, address, value.to_bytes(size, "little")), 6)
-            if reply_data(reply, motor, 0) is not None:
+            self._bus.exchange(packet(motor, _WRITE, address, value.to_bytes(size, "little")), 6)
+            if self._bus.number(motor, address, size) == value:
                 return
-        raise MotorSilentError(f"Motor {motor} didn't answer.")
+        raise MotorSilentError(f"Motor {motor} didn't keep {value} at {address}.")
 
-    def release(self) -> None:
-        for motor in SO101_JOINTS.values():
-            self._write(motor, _TORQUE, 1, 0)
+    def release(self, motor: int) -> None:
+        self._set(motor, _TORQUE, 1, 0)
 
     def read(self, motor: int) -> JointCalibration:
-        offset = self._bus.word(motor, _HOMING_OFFSET)
+        offset = self._bus.number(motor, _HOMING_OFFSET)
         return JointCalibration(
             id=motor,
             drive_mode=0,
             homing_offset=-(offset & ~_OFFSET_SIGN) if offset & _OFFSET_SIGN else offset,
-            range_min=self._bus.word(motor, _MIN_POSITION),
-            range_max=self._bus.word(motor, _MAX_POSITION),
+            range_min=self._bus.number(motor, _MIN_POSITION),
+            range_max=self._bus.number(motor, _MAX_POSITION),
         )
 
-    def store(self, joint: JointCalibration) -> None:
-        offset = joint.homing_offset
-        self._write(joint.id, _TORQUE, 1, 0)
-        self._write(joint.id, _LOCK, 1, 0)
+    def store(self, joint: JointCalibration, *, moves_from: int | None = None) -> None:
+        self.release(joint.id)
         try:
-            self._write(joint.id, _OPERATING_MODE, 1, _POSITION_MODE)
-            self._write(joint.id, _HOMING_OFFSET, 2, -offset | _OFFSET_SIGN if offset < 0 else offset)
-            self._write(joint.id, _MIN_POSITION, 2, joint.range_min)
-            self._write(joint.id, _MAX_POSITION, 2, joint.range_max)
+            self._set(joint.id, _LOCK, 1, 0)
+            if moves_from is not None:
+                trial = moves_from + WORKSTATION_LIMITS.trial_offset_ticks * (-1 if moves_from > 0 else 1)
+                self._move_offset(joint.id, moves_from, trial)
+                self._move_offset(joint.id, trial, joint.homing_offset)
+            else:
+                self._set_offset(joint.id, joint.homing_offset)
+            self._set(joint.id, _MIN_POSITION, 2, joint.range_min)
+            self._set(joint.id, _MAX_POSITION, 2, joint.range_max)
         finally:
-            self._write(joint.id, _LOCK, 1, 1)
+            self._set(joint.id, _LOCK, 1, 1)
+
+    def _set_offset(self, motor: int, offset: int) -> None:
+        self._set(motor, _HOMING_OFFSET, 2, -offset | _OFFSET_SIGN if offset < 0 else offset)
+
+    def _move_offset(self, motor: int, now: int, then: int) -> None:
+        reported = self._bus.position(motor)
+        self._set_offset(motor, then)
+        if abs(_turned(reported + now - then, self._bus.position(motor))) > WORKSTATION_LIMITS.nudge_ticks:
+            raise MotorSilentError(f"Motor {motor} doesn't use its offset as expected.")
 
     def position(self, motor: int) -> int:
         return self._bus.position(motor)
 
+    def is_locked(self, motor: int) -> bool:
+        return self._bus.number(motor, _LOCK, 1) == 1
 
-def _apart(one: int, other: int) -> int:
+
+def _turned(before: int, after: int) -> int:
     half = TICKS_PER_TURN // 2
-    return abs((one - other + half) % TICKS_PER_TURN - half)
+    return (after - before + half) % TICKS_PER_TURN - half
 
 
 def _write_private(path: Path, joints: dict[str, JointCalibration]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
-    part.write_text(json.dumps({name: asdict(joint) for name, joint in joints.items()}, indent=4))
+    with part.open("w") as stream:
+        json.dump({name: asdict(joint) for name, joint in joints.items()}, stream, indent=4)
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(part, path)
 
 
+def _file_name(arm: str) -> str:
+    return "".join(letter if letter.isalnum() else "_" for letter in arm)
+
+
+def _pending(folder: Path, arm: str) -> Path:
+    return folder / "pending" / f"{_file_name(arm)}.json"
+
+
+def is_unfinished(folder: Path, arm: str) -> bool:
+    return _pending(folder, arm).exists()
+
+
 class Calibration:
-    def __init__(self, bus: MotorBus, *, arm: str, folder: Path) -> None:
+    def __init__(self, bus: MotorBus, *, arm: str, attempt: str, folder: Path) -> None:
         self._bus = CalibrationBus(bus)
-        self._arm = "".join(letter if letter.isalnum() else "_" for letter in arm)
+        self._attempt = attempt
         self._folder = folder
+        self._name = _file_name(arm)
+        self._pending = _pending(folder, arm)
         self._before = {name: self._bus.read(motor) for name, motor in SO101_JOINTS.items()}
         self._offsets = {name: joint.homing_offset for name, joint in self._before.items()}
         self._encoders: dict[str, int] = {}
+        self._at: dict[str, int] = {}
         self._ranges: dict[str, tuple[int, int]] = {}
-        self._too_short: tuple[str, ...] = ()
         self._step: Step = "middle"
-        self._restored: bool | None = None
-        self._bus.release()
+        for motor in SO101_JOINTS.values():
+            self._bus.release(motor)
 
     @property
     def state(self) -> CalibrationState:
-        return CalibrationState(self._step, dict(self._ranges), self._too_short, self._restored)
+        shortest = WORKSTATION_LIMITS.shortest_range_ticks
+        return CalibrationState(
+            attempt=self._attempt,
+            step=self._step,
+            ranges=dict(self._ranges),
+            short=tuple(name for name, (low, high) in self._ranges.items() if high - low < shortest),
+            past_turn=tuple(name for name, (low, high) in self._ranges.items() if low < 0 or high > _LAST),
+        )
 
     def follow(self) -> dict[str, int]:
-        self._encoders = {
+        encoders = {
             name: (self._bus.position(motor) + self._before[name].homing_offset) % TICKS_PER_TURN
             for name, motor in SO101_JOINTS.items()
         }
-        joints = {
-            name: (encoder - self._offsets[name]) % TICKS_PER_TURN for name, encoder in self._encoders.items()
-        }
         if self._step == "range":
+            for name, encoder in encoders.items():
+                self._at[name] += _turned(self._encoders[name], encoder)
             for name, (low, high) in self._ranges.items():
-                self._ranges[name] = (min(low, joints[name]), max(high, joints[name]))
-        return joints
+                self._ranges[name] = (min(low, self._at[name]), max(high, self._at[name]))
+        self._encoders = encoders
+        return {name: (encoder - self._offsets[name]) % TICKS_PER_TURN for name, encoder in encoders.items()}
 
     def set_middle(self) -> None:
         if self._step not in ("middle", "range"):
-            raise CalibrationRefusedError("This calibration has ended.")
+            return
+        self._step = "middle"
         self.follow()
-        furthest = _OFFSET_SIGN - 1
         self._offsets = {
-            name: max(-furthest, min(furthest, encoder - _MIDDLE)) for name, encoder in self._encoders.items()
+            name: max(-_FURTHEST_OFFSET, min(_FURTHEST_OFFSET, encoder - _MIDDLE))
+            for name, encoder in self._encoders.items()
         }
-        here = {name: (at - self._offsets[name]) % TICKS_PER_TURN for name, at in self._encoders.items()}
-        self._ranges = {name: (at, at) for name, at in here.items() if name != FULL_TURN_JOINT}
-        self._too_short = ()
+        self._at = {name: encoder - self._offsets[name] for name, encoder in self._encoders.items()}
+        self._ranges = {name: (at, at) for name, at in self._at.items() if name != FULL_TURN_JOINT}
         self._step = "range"
 
-    def measured(self) -> dict[str, JointCalibration]:
-        return {
+    def save(self, *, may_start: Callable[[], bool] = lambda: True) -> None:
+        if self._step != "range" or self.state.short or self.state.past_turn:
+            return
+        after = {
             name: JointCalibration(motor, 0, self._offsets[name], *self._ranges.get(name, (0, _LAST)))
             for name, motor in SO101_JOINTS.items()
         }
-
-    def save(self) -> None:
-        if self._step != "range":
-            raise CalibrationRefusedError("Set the middle pose first.")
-        self._too_short = tuple(
-            name
-            for name, (low, high) in self._ranges.items()
-            if high - low < WORKSTATION_LIMITS.shortest_range_ticks
-        )
-        if self._too_short:
-            return
-        after = self.measured()
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        previous = self._folder / "previous" / f"{self._name}-{time.time_ns()}.json"
+        was_pending = self._pending.exists()
         try:
-            _write_private(self._folder / "previous" / f"{self._arm}-{stamp}.json", self._before)
+            _write_private(previous, self._before)
+            if not was_pending:
+                _write_private(self._pending, self._before)
         except OSError:
-            self._step, self._restored = "failed", True
+            self._step = "unwritten"
+            return
+        if not may_start():
+            if not was_pending:
+                self._pending.unlink(missing_ok=True)
+            self._step = "unwritten"
             return
         try:
             for name, joint in after.items():
-                self._store_and_check(self._before[name], joint)
-            if {name: self._bus.read(joint.id) for name, joint in after.items()} != after:
+                self._bus.store(joint, moves_from=self._before[name].homing_offset)
+            if not self._holds(after):
                 raise MotorSilentError("The motors kept other values.")
-            _write_private(self._folder / f"{self._arm}.json", after)
+            _write_private(self._folder / f"{self._name}.json", after)
+            self._pending.unlink(missing_ok=True)
         except (MotorSilentError, OSError):
-            self._step, self._restored = "failed", self._put_back()
+            is_back = self._put_back()
+            if is_back and not was_pending:
+                with suppress(OSError):
+                    self._pending.unlink(missing_ok=True)
+            self._step = "restored" if is_back and not was_pending else "unfinished"
             return
         self._step = "saved"
 
-    def _store_and_check(self, before: JointCalibration, after: JointCalibration) -> None:
-        reported = self._bus.position(before.id)
-        self._bus.store(after)
-        expected = reported + before.homing_offset - after.homing_offset
-        if _apart(self._bus.position(after.id), expected) > WORKSTATION_LIMITS.offset_check_ticks:
-            raise MotorSilentError(f"Motor {after.id} doesn't use its offset as expected.")
+    def _holds(self, joints: dict[str, JointCalibration]) -> bool:
+        return all(
+            self._bus.read(joint.id) == joint and self._bus.is_locked(joint.id) for joint in joints.values()
+        )
 
     def _put_back(self) -> bool:
         for joint in self._before.values():
             with suppress(MotorSilentError, OSError):
                 self._bus.store(joint)
         with suppress(MotorSilentError, OSError):
-            return all(self._bus.read(joint.id) == joint for joint in self._before.values())
+            return self._holds(self._before)
         return False

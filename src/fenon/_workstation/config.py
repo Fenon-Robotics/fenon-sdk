@@ -23,7 +23,9 @@ class WorkstationLimits:
     state_period_s: float = 1 / 15
     max_message_bytes: int = 4096
     shortest_range_ticks: int = 300
-    offset_check_ticks: int = 100
+    trial_offset_ticks: int = 500
+    nudge_ticks: int = 100
+    longest_save_s: float = 30.0
 
 
 WORKSTATION_LIMITS = WorkstationLimits()

@@ -3,6 +3,7 @@
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -157,40 +158,122 @@ def step(arms: list[ArmReading]) -> str | None:
     return arms[0].calibration.step if arms and arms[0].calibration else None
 
 
+ONE, TWO = "attempt-one", "attempt-two"
+
+
+def measure(arm: PretendArm, rig: Rig, attempt: str = ONE) -> None:
+    until(rig, lambda arms: bool(arms) and arms[0].status == "ready")
+    rig.calibrate("LEFT", attempt, "start")
+    until(rig, lambda arms: step(arms) == "middle")
+    rig.calibrate("LEFT", attempt, "set_middle")
+    until(rig, lambda arms: step(arms) == "range")
+    for end in (1700, 1000, 1700, 2400, 3000, 2400, 2048):
+        arm.positions = {**dict.fromkeys(STILL, end), 5: 2048}
+        until(rig, lambda arms, end=end: arms[0].joints is not None and arms[0].joints["gripper"] == end - 1)
+
+
 def test_an_arm_is_calibrated_while_the_other_stays_live(bench: Bench, rig: Rig):
     arm = bench.add(LEFT)
     other = bench.add(RIGHT)
     rig.start()
-    until(rig, lambda arms: [a.status for a in arms] == ["ready", "ready"])
-    rig.calibrate("LEFT", "start")
-    until(rig, lambda arms: step(arms) == "middle")
-    rig.calibrate("LEFT", "set_middle")
-    until(rig, lambda arms: step(arms) == "range")
-    for end in (1000, 3000):
-        arm.positions = {**dict.fromkeys(STILL, end), 5: 2048}
-        until(rig, lambda arms, end=end: arms[0].joints is not None and arms[0].joints["gripper"] == end - 1)
-    rig.calibrate("LEFT", "save")
-    done, live = until(rig, lambda arms: step(arms) == "saved")
+    measure(arm, rig)
+    rig.calibrate("LEFT", ONE, "save")
+    until(rig, lambda arms: step(arms) == "saved")
+    done, live = until(rig, lambda arms: arms[0].gripper_range is not None)
     assert done.gripper_range == (999, 2999)
     assert live.status == "ready"
     assert other.written == []
-    rig.calibrate("LEFT", "cancel")
+    rig.calibrate("LEFT", TWO, "cancel")
+    assert step(rig.arms()) == "saved"
+    rig.calibrate("LEFT", ONE, "cancel")
     until(rig, lambda arms: arms[0].calibration is None)
 
 
 def test_a_cancelled_or_lost_calibration_stores_nothing(bench: Bench, rig: Rig):
     arm = bench.add(LEFT)
     rig.start()
-    until(rig, lambda arms: bool(arms) and arms[0].status == "ready")
-    for end in ("cancel", "silence"):
-        rig.calibrate("LEFT", "start")
-        rig.calibrate("LEFT", "set_middle")
-        until(rig, lambda arms: step(arms) == "range")
-        if end == "cancel":
-            rig.calibrate("LEFT", "cancel")
-        else:
-            arm.silent = {3}
-            until(rig, lambda arms: arms[0].status == "silent")
-            arm.silent = set()
-        until(rig, lambda arms: arms[0].status == "ready" and arms[0].calibration is None)
+    measure(arm, rig)
+    rig.calibrate("LEFT", ONE, "cancel")
+    until(rig, lambda arms: arms[0].calibration is None)
+    measure(arm, rig, TWO)
+    arm.silent = {3}
+    until(rig, lambda arms: arms[0].status == "silent")
+    arm.silent = set()
+    until(rig, lambda arms: arms[0].status == "ready" and arms[0].calibration is None)
+    assert {(address, value) for _, address, value in arm.written} == {(40, 0)}
+
+
+def test_only_the_attempt_that_started_can_steer(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    for action in ("start", "save", "cancel"):
+        rig.calibrate("LEFT", TWO, action)
+    time.sleep(0.05)
+    [reading] = rig.arms()
+    assert reading.calibration is not None
+    assert (reading.calibration.attempt, reading.calibration.step) == (ONE, "range")
     assert {address for _, address, _ in arm.written} == {40}
+
+
+def test_cancelling_beats_a_save_still_in_the_queue(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    for _ in range(20):
+        measure(arm, rig)
+        rig.calibrate("LEFT", ONE, "save")
+        rig.calibrate("LEFT", ONE, "cancel")
+        until(rig, lambda arms: arms[0].calibration is None)
+    stored = arm.registers[6]
+    assert (stored[9], stored[11]) in {(1748, 2348), (999, 2999)}
+    assert {arm.registers[motor][55] for motor in arm.registers} == {1}
+
+
+def test_closing_waits_for_a_save_to_end(bench: Bench, rig: Rig, monkeypatch: pytest.MonkeyPatch):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    quick = WorkstationLimits(stop_timeout_s=0.01, search_period_s=0.01, read_period_s=0.002)
+    monkeypatch.setattr(rig_module, "WORKSTATION_LIMITS", quick)
+    writing = Event()
+
+    def slowly(motor: int, address: int) -> None:
+        if address == 31:
+            writing.set()
+            time.sleep(0.02)
+
+    arm.before_write = slowly
+    rig.calibrate("LEFT", ONE, "save")
+    assert writing.wait(5)
+    rig.close()
+    assert [(arm.registers[m][9], arm.registers[m][55]) for m in (1, 6)] == [(999, 1), (999, 1)]
+
+
+def test_how_a_save_ended_outlives_the_arm_and_the_run(bench: Bench, rig: Rig, tmp_path: Path):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+
+    def pull(motor: int, address: int) -> None:
+        if motor == 4 and address == 11:
+            arm.unplugged = True
+            del bench.arms[LEFT]
+
+    arm.before_write = pull
+    rig.calibrate("LEFT", ONE, "save")
+    until(rig, lambda arms: step(arms) == "unfinished")
+    time.sleep(0.05)
+    [gone] = rig.arms()
+    assert (gone.status, step([gone])) == ("silent", "unfinished")
+    rig.close()
+
+    arm.before_write, arm.unplugged = None, False
+    bench.arms[LEFT] = arm
+    later = Rig(bench, calibrations=tmp_path)
+    later.start()
+    [found] = until(later, lambda arms: step(arms) == "unfinished" and arms[0].status == "ready")
+    assert found.gripper_range is None
+    measure(arm, later, TWO)
+    later.calibrate("LEFT", TWO, "save")
+    until(later, lambda arms: step(arms) == "saved" and arms[0].gripper_range is not None)
+    later.close()

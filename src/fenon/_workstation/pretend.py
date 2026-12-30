@@ -20,19 +20,21 @@ _SWAY_S = 4.0
 
 
 class PretendArm:
-    _STORED: ClassVar[dict[int, int]] = {9: 2, 11: 2, 31: 2, 33: 1}
+    _STORED: ClassVar[dict[int, int]] = {9: 2, 11: 2, 31: 2}
     _LIVE: ClassVar[dict[int, int]] = {40: 1, 55: 1}
 
     def __init__(
         self, *, model: int = SO101_MODEL_NUMBER, monotonic: Callable[[], float] = time.monotonic
     ) -> None:
         self.model = model
-        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 33: 0, 40: 0, 55: 1}
+        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 40: 1, 55: 1}
         self.registers = {motor: dict(factory) for motor in SO101_JOINTS.values()}
         middle = TICKS_PER_TURN // 2
         self.gripper_range = (middle - _SWAY_TICKS, middle + _SWAY_TICKS)
         self.positions: dict[int, int] | None = None
         self.offset_works = True
+        self.before_write: Callable[[int, int], None] | None = None
+        self.lose_replies = 0
         self.written: list[tuple[int, int, int]] = []
         self.silent: set[int] = set()
         self.unplugged = False
@@ -77,7 +79,16 @@ class PretendArm:
                 stored = self.registers[motor][address] if value is None else value
                 answer = bytes((motor, size + 2, 0)) + stored.to_bytes(size, "little")
             else:
+                if self.before_write is not None:
+                    self.before_write(motor, address)
+                    if self.unplugged:
+                        raise OSError("The board was unplugged.")
+                    if motor in self.silent:
+                        return len(data)
                 self._keep(motor, address, bytes(values))
+                if self.lose_replies:
+                    self.lose_replies -= 1
+                    return len(data)
                 answer = bytes((motor, 2, 0))
             self._reply = b"\xff\xff" + answer + bytes((checksum(answer),))
         return len(data)

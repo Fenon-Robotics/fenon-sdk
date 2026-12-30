@@ -71,22 +71,24 @@ class MotorBus:
         self._link.write(request)
         return self._link.read(reply_size)
 
-    def word(self, motor: int, address: int) -> int:
+    def number(self, motor: int, address: int, size: int = 2) -> int:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
-            data = reply_data(self.exchange(packet(motor, _READ, address, b"\x02"), 8), motor, 2)
+            data = reply_data(
+                self.exchange(packet(motor, _READ, address, bytes((size,))), size + 6), motor, size
+            )
             if data is not None:
                 return int.from_bytes(data, "little")
         raise MotorSilentError(f"Motor {motor} didn't answer.")
 
     def model_number(self, motor: int) -> int:
-        return self.word(motor, _MODEL_NUMBER)
+        return self.number(motor, _MODEL_NUMBER)
 
     def position(self, motor: int) -> int:
-        value = self.word(motor, _PRESENT_POSITION)
+        value = self.number(motor, _PRESENT_POSITION)
         return -(value & ~_SIGN_BIT) if value & _SIGN_BIT else value
 
     def measured_range(self, motor: int) -> tuple[int, int] | None:
-        low, high = self.word(motor, _MIN_POSITION), self.word(motor, _MAX_POSITION)
+        low, high = self.number(motor, _MIN_POSITION), self.number(motor, _MAX_POSITION)
         last = TICKS_PER_TURN - 1
         return (low, high) if low < high <= last and (low, high) != (0, last) else None
 

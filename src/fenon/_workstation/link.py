@@ -4,7 +4,7 @@ It listens on 127.0.0.1 only. The browser names the page's origin, and only the 
 to is let in; a request without an origin is refused too. The program sends ``State`` about 15 times a
 second. The page may say three things: ``PlaceArm``, where an arm stands; ``ShowingArms``, which project's
 arms are on screen, which other open Console pages don't say; and ``CalibrateArm``, the person's next step in
-a calibration. One page calibrates an arm at a time, and if that page goes away the calibration is cancelled.
+a calibration. A page names each attempt, and when it goes away its attempts are cancelled.
 ``version`` changes when an older page could misread the messages.
 """
 
@@ -32,10 +32,11 @@ _REFUSED = 1008
 class CalibrationReport(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    attempt: str
     step: Step
     ranges: dict[str, tuple[int, int]]
-    too_short: tuple[str, ...]
-    restored: bool | None
+    short: tuple[str, ...]
+    past_turn: tuple[str, ...]
 
 
 class ArmState(BaseModel):
@@ -78,6 +79,7 @@ class CalibrateArm(BaseModel):
 
     type: Literal["calibrate_arm"]
     arm: str
+    attempt: str = Field(min_length=8, max_length=64)
     action: CalibrationAction
 
 
@@ -93,7 +95,6 @@ class ConsoleLink:
         self._computer = computer
         self._project = project
         self._console = console
-        self._calibrating: dict[str, ServerConnection] = {}
         self.arms_shown = asyncio.Event()
 
     def state(self) -> State:
@@ -127,6 +128,7 @@ class ConsoleLink:
             yield next(iter(server.sockets)).getsockname()[1]
 
     async def _talk(self, page: ServerConnection) -> None:
+        attempts: set[tuple[str, str]] = set()
         sending = asyncio.create_task(self._send_state(page))
         try:
             with suppress(ConnectionClosed):
@@ -139,23 +141,14 @@ class ConsoleLink:
                     if isinstance(request, PlaceArm):
                         await self._place(request)
                     elif isinstance(request, CalibrateArm):
-                        self._calibrate(page, request)
+                        attempts.add((request.arm, request.attempt))
+                        self._rig.calibrate(request.arm, request.attempt, request.action)
                     elif request.project == self._project:
                         self.arms_shown.set()
         finally:
             sending.cancel()
-            for arm in [arm for arm, owner in self._calibrating.items() if owner is page]:
-                self._calibrate(page, CalibrateArm(type="calibrate_arm", arm=arm, action="cancel"))
-
-    def _calibrate(self, page: ServerConnection, request: CalibrateArm) -> None:
-        ready = any(arm.id == request.arm and arm.status == "ready" for arm in self._rig.arms())
-        if request.action == "start" and ready:
-            self._calibrating.setdefault(request.arm, page)
-        if self._calibrating.get(request.arm) is not page:
-            return
-        self._rig.calibrate(request.arm, request.action)
-        if request.action == "cancel":
-            del self._calibrating[request.arm]
+            for arm, attempt in attempts:
+                self._rig.calibrate(arm, attempt, "cancel")
 
     async def _place(self, request: PlaceArm) -> None:
         here = any(arm.id == request.arm for arm in self._rig.arms())

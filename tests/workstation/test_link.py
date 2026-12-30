@@ -199,33 +199,31 @@ def test_an_unreadable_file_counts_as_empty(tmp_path: Path):
 
 class CalibratingRig(StillRig):
     def __init__(self) -> None:
-        self.asked: list[tuple[str, str]] = []
+        self.asked: list[tuple[str, str, str]] = []
 
-    def calibrate(self, arm: str, action: str) -> None:
-        self.asked.append((arm, action))
+    def calibrate(self, arm: str, attempt: str, action: str) -> None:
+        self.asked.append((arm, attempt, action))
 
 
-def test_one_page_calibrates_and_leaving_cancels(tmp_path: Path):
+def test_leaving_cancels_only_that_pages_attempts(tmp_path: Path):
     rig = CalibratingRig()
+
+    async def ask(page: ClientConnection, attempt: str, action: str) -> None:
+        request = {"type": "calibrate_arm", "arm": "A1", "attempt": attempt, "action": action}
+        await page.send(json.dumps(request))
+        await asyncio.sleep(0.05)
 
     async def run() -> None:
         link = ConsoleLink(rig, Places(tmp_path / "w.json"), computer="b", project="p", console=CONSOLE)
-
-        async def ask(page: ClientConnection, arm: str, action: str) -> None:
-            await page.send(json.dumps({"type": "calibrate_arm", "arm": arm, "action": action}))
-            await page.ping()
-            await asyncio.sleep(0.05)
-
         async with link.open(0) as port, console(port) as other:
+            await ask(other, "attempt-other", "start")
             async with console(port) as page:
-                await ask(page, "B2", "start")
-                await ask(page, "A1", "save")
-                assert rig.asked == []
-                await ask(page, "A1", "start")
-                await ask(other, "A1", "start")
-                await ask(other, "A1", "cancel")
-                assert rig.asked == [("A1", "start")]
+                await ask(page, "attempt-mine", "start")
             await asyncio.sleep(0.1)
-            assert rig.asked == [("A1", "start"), ("A1", "cancel")]
+            assert rig.asked == [
+                ("A1", "attempt-other", "start"),
+                ("A1", "attempt-mine", "start"),
+                ("A1", "attempt-mine", "cancel"),
+            ]
 
     asyncio.run(run())
