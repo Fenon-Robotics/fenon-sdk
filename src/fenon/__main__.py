@@ -1,8 +1,9 @@
-"""Fenon CLI commands for starting, configuring and revoking a device session."""
+"""Fenon CLI commands: device sessions, and connecting this computer's arms."""
 
 from __future__ import annotations
 
 import argparse
+import socket
 import sys
 import webbrowser
 from collections.abc import Sequence
@@ -69,7 +70,7 @@ def _discard_unstored(console: ConsoleSession, path: Path, token: str, *, save_s
         console.revoke(token)
 
 
-def _login(args: argparse.Namespace) -> None:
+def _login(args: argparse.Namespace) -> DeviceCredentials:
     settings = Settings()
     api_base = private_url(settings.base_url)
     console = ConsoleSession(settings.console_url)
@@ -98,6 +99,7 @@ def _login(args: argparse.Namespace) -> None:
         _discard_unstored(console, path, token, save_started=save_started)
         raise
     print(f"Signed in as {_terminal_text(email)}. Default project: {project}.")
+    return current
 
 
 def _logout() -> None:
@@ -131,6 +133,40 @@ def _set_project(project: str | None) -> None:
     print(f"Default project: {selected}.")
 
 
+def _workstation_sign_in(args: argparse.Namespace) -> tuple[DeviceCredentials, str]:
+    console = private_url(Settings().console_url, origin_only=True)
+    credentials = read_credentials(credential_path())
+    if credentials is not None and credentials.console == console:
+        try:
+            project, email = _choose(
+                ConsoleSession(console), credentials.token, args.project or credentials.project
+            )
+        except AuthError as error:
+            if error.code != "invalid_credentials":
+                raise
+        else:
+            print(f"Signed in as {_terminal_text(email)}.", flush=True)
+            return credentials, project
+    credentials = _login(args)
+    return credentials, credentials.project
+
+
+def _connect_workstation(args: argparse.Namespace) -> None:
+    from ._workstation import PretendBoards, UsbBoards, run_workstation
+
+    credentials, project = _workstation_sign_in(args)
+    run_workstation(
+        PretendBoards() if args.pretend else UsbBoards(args.port),
+        places=credential_path().with_name(
+            "pretend-workstation.json" if args.pretend else "workstation.json"
+        ),
+        computer=socket.gethostname(),
+        project=project,
+        console=credentials.console,
+        say=lambda line: print(_terminal_text(line), flush=True),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fenon")
     parser.add_argument("--version", action="version", version=f"fenon {__version__}")
@@ -141,6 +177,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands.add_parser("logout")
     projects = commands.add_parser("projects").add_subparsers(dest="project_command", required=True)
     projects.add_parser("use").add_argument("project", nargs="?", metavar="ID")
+    workstation = commands.add_parser("workstation").add_subparsers(dest="workstation_command", required=True)
+    connect = workstation.add_parser("connect", help="connect the arms on this computer to the Fenon Console")
+    connect.add_argument("--project", metavar="ID")
+    connect.add_argument("--no-browser", action="store_true")
+    connect.add_argument(
+        "--port", action="append", default=[], metavar="DEVICE", help="use only this USB port"
+    )
+    connect.add_argument("--pretend", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         if args.command == "login":
@@ -149,6 +193,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _logout()
         elif args.command == "projects":
             _set_project(args.project)
+        elif args.command == "workstation":
+            _connect_workstation(args)
         else:
             print(f"fenon {__version__}")
     except FenonError as error:

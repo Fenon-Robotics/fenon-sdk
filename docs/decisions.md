@@ -11,3 +11,29 @@ Local credential edits are serialized and replacements are atomic. Signing in ag
 session. The next CLI command can finish that revocation if interrupted. Signing out uses the console first, retaining the local credential if the request fails and can be retried.
 An API key would outlive the login and could not be revoked from the device list. The console and API must both
 support the device exchange before users can sign in with it.
+
+## 2026-12-30 The workstation program reads the motors itself
+
+Decision: `fenon workstation connect` finds the SO-101 arms on this computer and streams their joints to the Console
+page in its browser. It talks to the motors with a small reader of its own over `pyserial`, and to the page over one
+WebSocket (`websockets`) on `127.0.0.1`. This version only reads: `motors.py` builds no packet but READ.
+
+One reader serves Feetech STS3215 and Hiwonder HX-30HM motors. Hiwonder's LeRobot fork
+(`Hiwonder-official/hiwonder-SoArm-101`, `motors/hiwonder/tables.py`) uses Feetech's register table, sign encoding,
+protocol and model number (777) for the HX-30HM. The two makes therefore can't be told apart, and needn't be.
+
+Both makes' motor boards use the same USB chip (`1a86:55d3`, WCH CH343), so only that chip is opened by itself;
+`--port` names any other board. Before opening, `/proc` (Linux) or `lsof` (macOS) says whether a program has it.
+
+Why: LeRobot 0.7.1 brings PyTorch, about 3.1 GB on Linux and 225 MB on a Mac, against 46 MB and 28 MB for this
+package. Installing one command should take seconds. A WebSocket carries an origin the browser sets, so one exact
+comparison keeps every other site out, without CORS.
+
+Rejected: depending on LeRobot; the browser's own serial access, which works only in Chromium and ends with the tab;
+sending joints through Fenon's servers, which would tie arm control to the internet; asking motors one shared question
+(SYNC READ), until it is tried on both makes.
+
+Risks: neither make has been tried on real hardware with this reader. Hiwonder's fork assumes 777 instead of asking
+the motor, and its leader arms use another motor (HX-10HM), so a real Hiwonder arm may report another number; the
+terminal prints what an unsupported arm reported. Opening a serial port may restart what is behind it, and the CH343 is
+sold on a few other boards too. A program run by another user can't be seen before opening.

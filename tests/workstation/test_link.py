@@ -1,0 +1,164 @@
+"""The local link over real sockets: who may connect, what they see, and the one thing they may say."""
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+import pytest
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import InvalidStatus
+from websockets.typing import Origin
+
+from fenon._workstation.link import ConsoleLink
+from fenon._workstation.places import Place, Places
+from fenon._workstation.rig import ArmReading, Rig
+
+CONSOLE = "https://console.fenon.ai"
+JOINTS = {"shoulder_pan": 2048}
+LEFT_LEADER = Place(side="left", role="leader")
+
+
+class StillRig(Rig):
+    def __init__(self) -> None:
+        pass
+
+    def arms(self) -> list[ArmReading]:
+        return [
+            ArmReading("A1", "/dev/a", "ready", joints=JOINTS, moved=True),
+            ArmReading("B2", "/dev/b", "busy", used_by="python3.12"),
+        ]
+
+
+def talk(places: Path, page: Callable[[int], Awaitable[None]]) -> None:
+    async def run() -> None:
+        link = ConsoleLink(
+            StillRig(), Places(places), computer="bench", project="proj_0123456789ab", console=CONSOLE
+        )
+        async with link.open(0) as port:
+            await asyncio.wait_for(page(port), 5)
+
+    asyncio.run(run())
+
+
+def console(port: int) -> connect:
+    return connect(f"ws://127.0.0.1:{port}", origin=Origin(CONSOLE), proxy=None)
+
+
+async def placed(page: ClientConnection, arm: str) -> object:
+    state = json.loads(await page.recv())
+    return next(found["place"] for found in state["arms"] if found["id"] == arm)
+
+
+def test_the_console_sees_every_arm(tmp_path: Path):
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            state = json.loads(await socket.recv())
+        assert state == {
+            "type": "state",
+            "version": 1,
+            "computer": "bench",
+            "project": "proj_0123456789ab",
+            "arms": [
+                {
+                    "id": "A1",
+                    "device": "/dev/a",
+                    "status": "ready",
+                    "used_by": None,
+                    "place": None,
+                    "joints": JOINTS,
+                    "moved": True,
+                },
+                {
+                    "id": "B2",
+                    "device": "/dev/b",
+                    "status": "busy",
+                    "used_by": "python3.12",
+                    "place": None,
+                    "joints": None,
+                    "moved": False,
+                },
+            ],
+        }
+
+    talk(tmp_path / "workstation.json", page)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        None,
+        "null",
+        "http://console.fenon.ai",
+        "https://console.fenon.ai.evil.example",
+        "https://evil.example",
+        "https://console.fenon.ai:8443",
+        "http://localhost:3000",
+    ],
+)
+def test_every_other_page_is_refused(tmp_path: Path, origin: str | None):
+    async def page(port: int) -> None:
+        with pytest.raises(InvalidStatus) as refused:
+            async with connect(
+                f"ws://127.0.0.1:{port}", origin=Origin(origin) if origin else None, proxy=None
+            ):
+                pass
+        assert refused.value.response.status_code == 403
+
+    talk(tmp_path / "workstation.json", page)
+
+
+def test_a_place_is_shown_saved_and_moved_to_another_arm(tmp_path: Path):
+    path = tmp_path / "workstation.json"
+
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            for arm, other in (("A1", "B2"), ("B2", "A1")):
+                await socket.send(
+                    json.dumps({"type": "place_arm", "arm": arm, "place": LEFT_LEADER.model_dump()})
+                )
+                while await placed(socket, arm) is None:
+                    pass
+                assert await placed(socket, other) is None
+
+    talk(path, page)
+    assert Places(path).of("B2") == LEFT_LEADER
+    assert Places(path).of("A1") is None
+
+
+def test_an_arm_that_is_not_here_is_never_saved(tmp_path: Path):
+    path = tmp_path / "workstation.json"
+
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            await socket.send(
+                json.dumps({"type": "place_arm", "arm": "Z9", "place": LEFT_LEADER.model_dump()})
+            )
+            await socket.send(
+                json.dumps({"type": "place_arm", "arm": "A1", "place": LEFT_LEADER.model_dump()})
+            )
+            while await placed(socket, "A1") is None:
+                pass
+
+    talk(path, page)
+    assert Places(path).of("Z9") is None
+
+
+@pytest.mark.parametrize("message", ["{", '{"type":"write","motor":1}', '{"type":"place_arm","arm":"A1"}'])
+def test_any_other_message_ends_the_link(tmp_path: Path, message: str):
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            await socket.send(message)
+            await socket.wait_closed()
+        assert socket.close_code == 1008
+
+    talk(tmp_path / "workstation.json", page)
+
+
+def test_an_unreadable_file_counts_as_empty(tmp_path: Path):
+    path = tmp_path / "workstation.json"
+    path.write_text("not json")
+    places = Places(path)
+    assert places.of("A1") is None
+    places.put("A1", LEFT_LEADER)
+    assert Places(path).of("A1") == LEFT_LEADER

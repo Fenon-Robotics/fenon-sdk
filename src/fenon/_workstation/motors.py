@@ -1,0 +1,83 @@
+"""Reads the bus motors of an SO-101 arm: Feetech STS3215 and Hiwonder HX-30HM.
+
+Both makes share one packet format, register layout and model number (777), as Hiwonder's LeRobot fork
+declares, so one reader serves both. This module can only read: it builds no packet but READ, so it can't
+move an arm, switch its motors on or off, or change what they store. Positions are 0 to 4095 ticks for a
+full turn, with bit 15 as the sign.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from .config import WORKSTATION_LIMITS
+
+SO101_JOINTS = {
+    "shoulder_pan": 1,
+    "shoulder_lift": 2,
+    "elbow_flex": 3,
+    "wrist_flex": 4,
+    "wrist_roll": 5,
+    "gripper": 6,
+}
+SO101_MODEL_NUMBER = 777
+TICKS_PER_TURN = 4096
+
+_HEADER = b"\xff\xff"
+_READ = 0x02
+_MODEL_NUMBER = 3
+_PRESENT_POSITION = 56
+_SIGN_BIT = 1 << 15
+
+
+class BoardLink(Protocol):
+    def write(self, data: bytes, /) -> int | None: ...
+    def read(self, size: int = ..., /) -> bytes: ...
+    def reset_input_buffer(self) -> None: ...
+    def close(self) -> None: ...
+
+
+class MotorSilentError(Exception):
+    pass
+
+
+def checksum(body: bytes) -> int:
+    return ~sum(body) & 0xFF
+
+
+def _read_packet(motor: int, address: int, size: int) -> bytes:
+    body = bytes((motor, 4, _READ, address, size))
+    return _HEADER + body + bytes((checksum(body),))
+
+
+def _reply_data(reply: bytes, motor: int, size: int) -> bytes | None:
+    if len(reply) != size + 6 or not reply.startswith(_HEADER):
+        return None
+    body, received = reply[2:-1], reply[-1]
+    if body[0] != motor or body[1] != size + 2 or checksum(body) != received:
+        return None
+    return body[3:]
+
+
+class MotorBus:
+    def __init__(self, link: BoardLink) -> None:
+        self._link = link
+
+    def _read(self, motor: int, address: int) -> int:
+        for _ in range(WORKSTATION_LIMITS.read_attempts):
+            self._link.reset_input_buffer()
+            self._link.write(_read_packet(motor, address, 2))
+            data = _reply_data(self._link.read(8), motor, 2)
+            if data is not None:
+                return int.from_bytes(data, "little")
+        raise MotorSilentError(f"Motor {motor} didn't answer.")
+
+    def model_number(self, motor: int) -> int:
+        return self._read(motor, _MODEL_NUMBER)
+
+    def position(self, motor: int) -> int:
+        value = self._read(motor, _PRESENT_POSITION)
+        return -(value & ~_SIGN_BIT) if value & _SIGN_BIT else value
+
+    def close(self) -> None:
+        self._link.close()
