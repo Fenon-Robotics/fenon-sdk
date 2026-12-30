@@ -63,7 +63,7 @@ def run_workstation(
     open_page: Callable[[], None],
     port: int = WORKSTATION_LIMITS.link_port,
 ) -> None:
-    rig = Rig(boards)
+    rig = Rig(boards, calibrations=places.with_name("calibration"))
     link = ConsoleLink(rig, Places(places), computer=computer, project=project, console=console)
 
     async def run() -> None:

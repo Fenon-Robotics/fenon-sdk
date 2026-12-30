@@ -50,11 +50,12 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `_live/_generated.py` | codegen | Live-session shapes from the pinned fenon-api contract (subset; secrets `repr=False`; `API_CONTRACT_VERSION`) | `pydantic` | built |
 | `_workstation/__init__.py` | `_workstation` | Interface: `run_workstation`, `UsbBoards`, `PretendBoards`. Imported only when `fenon workstation connect` runs; nothing outside the package imports its modules | `_workstation.*` | built |
 | `_workstation/config.py` | `_workstation` | `WorkstationLimits`, `WORKSTATION_LIMITS`: motor bus, arm search and local link values | stdlib | built |
-| `_workstation/motors.py` | `_workstation` | `MotorBus`: reads model number, position and calibrated range from Feetech STS3215 and Hiwonder HX-30HM motors; can only build READ packets; `SO101_JOINTS`; the `BoardLink` a serial port or pretend arm satisfies | `_workstation.config` | built |
+| `_workstation/motors.py` | `_workstation` | `MotorBus`: reads model number, position and calibrated range from Feetech STS3215 and Hiwonder HX-30HM motors, and nothing else; `SO101_JOINTS`; the `BoardLink` a serial port or pretend arm satisfies | `_workstation.config` | built |
+| `_workstation/calibration.py` | `_workstation` | `Calibration`: LeRobot's steps for one arm, the backup, the write, its checks and putting the old values back. The only module that writes to a motor | `_workstation.config`, `_workstation.motors` | built |
 | `_workstation/ports.py` | `_workstation` | `UsbBoards`: which USB boards to open, their stable IDs, why one can't be opened (`BoardBusyError` with the program's name, `BoardForbiddenError`), and every later failure as an `OSError` | `_workstation.config`, `_workstation.motors`, `serial` (when used) | built |
 | `_workstation/rig.py` | `_workstation` | `Rig`: finds arms and follows each on its own thread; `ArmReading` (status, live joints, the gripper's calibrated range, whether it is being moved) | `_workstation.config`, `_workstation.motors`, `_workstation.ports` | built |
 | `_workstation/places.py` | `_workstation` | `Places`: which arm stands where, saved in `~/.config/fenon/workstation.json` | `pydantic` | built |
-| `_workstation/link.py` | `_workstation` | `ConsoleLink`: the WebSocket on `127.0.0.1:47810` for one exact Console origin; its messages `State`, `PlaceArm` and `ShowingArms`, and their `LINK_VERSION` | `_workstation.*`, `pydantic`, `websockets` | built |
+| `_workstation/link.py` | `_workstation` | `ConsoleLink`: the WebSocket on `127.0.0.1:47810` for one exact Console origin; its messages `State`, `PlaceArm`, `ShowingArms` and `CalibrateArm`, and their `LINK_VERSION` | `_workstation.*`, `pydantic`, `websockets` | built |
 | `_workstation/pretend.py` | `_workstation` | `PretendArm`, `PretendBoards`: arms that answer real motor packets, for tests and the hidden `--pretend` | `_workstation.motors`, `_workstation.ports` | built |
 | `_workstation/session.py` | `_workstation` | `run_workstation`: the command's run until Ctrl-C and what the terminal says | `_core`, `_workstation.*` | built |
 | `models/__init__.py` | `models` | Package marker; docstring only | — | built |
@@ -95,7 +96,8 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `live/test_results.py` | Parsing, ordering, matching by media time, unmatched results, gaps, contract mismatches | built |
 | `live/test_runner.py` | The runner on fake media: new sessions, refusals, lost connections, early ends, Ctrl-C, Jupyter, contract mismatches | built |
 | `models/pose/test_hamer_live.py` | Typed live frames, the shared `Hand` (schemas compared), `save`, `pose.hand(mode="live")` on fake media, the missing extra | built |
-| `workstation/test_motors.py`, `test_ports.py`, `test_rig.py` | Packets byte for byte and READ only; which boards are opened and why one isn't; arms found, moved, silent, unplugged, busy, unsupported | built |
+| `workstation/test_calibration.py` | LeRobot's values, nothing stored before saving, and the old values back after each kind of failure | built |
+| `workstation/test_motors.py`, `test_ports.py`, `test_rig.py` | Packets byte for byte, and that reading never writes; which boards are opened and why one isn't; arms found, moved, silent, unplugged, busy, unsupported | built |
 | `workstation/test_link.py`, `test_command.py` | The link over real sockets (every other origin refused, places, unknown messages); sign-in and project choice, and a whole run on pretend arms | built |
 | `live_stack/test_runner_stack.py` | Opt-in: `run_file` on the committed clips and the public call against the echo engine | built |
 | `live/test_source.py` | Every frame in order, rotation against ffmpeg's references, even cropping, size changes, refused files, pacing | built |

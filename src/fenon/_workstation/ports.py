@@ -3,8 +3,8 @@
 Only the USB chip on SO-101 motor boards is opened (Waveshare and Hiwonder both use it), because opening a
 serial port can restart an unrelated device. A board the person names with ``--port`` is trusted, whatever its
 chip. A board is opened only once we know no other program has it open. A board's ID is its serial number, so
-it stays the same in another socket; a board without a serial number of its own is known by its socket. Every
-failure of an opened board is an ``OSError``.
+it stays the same in another socket; a board without a serial number of its own is known by its
+socket, and can't be recognised after a restart. Every failure of an opened board is an ``OSError``.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -38,6 +38,11 @@ else:
 class Board:
     id: str
     device: str
+    serial: str | None = field(default=None, compare=False)
+
+    @property
+    def is_known_again(self) -> bool:
+        return self.serial is not None and self.id == self.serial
 
 
 class BoardBusyError(OSError):
@@ -105,6 +110,7 @@ class UsbBoards:
                 if port.serial_number and port.serial_number not in self._shared_serials
                 else port.location or port.device,
                 port.device,
+                port.serial_number or None,
             )
             for port in ports
         ]

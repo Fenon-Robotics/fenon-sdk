@@ -1,8 +1,8 @@
 """Pretend SO-101 arms for trying the workstation program without hardware (``--pretend``).
 
 They answer the motors' own packets, byte for byte, so everything above the serial port runs as it does on a
-real arm. Each arm sways one joint at a time. Any packet but READ is an error, because this program must
-never send one.
+real arm. Each arm sways one joint at a time. They keep what a calibration writes, as the motors do, and note
+it in ``written``; a write anywhere else, or to a locked motor's stored values, is an error.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
+from typing import ClassVar
 
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, BoardLink, checksum
 from .ports import Board
@@ -19,18 +20,46 @@ _SWAY_S = 4.0
 
 
 class PretendArm:
+    _STORED: ClassVar[dict[int, int]] = {9: 2, 11: 2, 31: 2}
+    _LIVE: ClassVar[dict[int, int]] = {40: 1, 55: 1}
+
     def __init__(
         self, *, model: int = SO101_MODEL_NUMBER, monotonic: Callable[[], float] = time.monotonic
     ) -> None:
         self.model = model
+        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 40: 1, 55: 1}
+        self.registers = {motor: dict(factory) for motor in SO101_JOINTS.values()}
         middle = TICKS_PER_TURN // 2
-        self.gripper_range: tuple[int, int] = (middle - _SWAY_TICKS, middle + _SWAY_TICKS)
+        self.gripper_range = (middle - _SWAY_TICKS, middle + _SWAY_TICKS)
         self.positions: dict[int, int] | None = None
+        self.offset_works = True
+        self.before_write: Callable[[int, int], None] | None = None
+        self.lose_replies = 0
+        self.fault = 0
+        self.write_fault = 0
+        self.broken_sign: int | None = None
+        self.written: list[tuple[int, int, int]] = []
         self.silent: set[int] = set()
         self.unplugged = False
         self.closed = False
         self._monotonic = monotonic
         self._reply = b""
+
+    @property
+    def gripper_range(self) -> tuple[int, int]:
+        stored = self.registers[SO101_JOINTS["gripper"]]
+        return stored[9], stored[11]
+
+    @gripper_range.setter
+    def gripper_range(self, ends: tuple[int, int]) -> None:
+        self.registers[SO101_JOINTS["gripper"]].update({9: ends[0], 11: ends[1]})
+
+    def _reported(self, motor: int) -> int:
+        stored = self.registers[motor][31]
+        offset = -(stored & 0x7FF) if stored & 0x800 else stored
+        if self.broken_sign is not None and offset * self.broken_sign > 0:
+            offset = -offset
+        return (self._position(motor) - (offset if self.offset_works else -offset)) % TICKS_PER_TURN
 
     def _position(self, motor: int) -> int:
         if self.positions is not None:
@@ -43,15 +72,40 @@ class PretendArm:
         if self.unplugged:
             raise OSError("The board was unplugged.")
         header, body, received = data[:2], data[2:-1], data[-1]
-        motor, length, instruction, address, size = body
-        if header != b"\xff\xff" or length != 4 or instruction != 0x02 or received != checksum(body):
-            raise ValueError("Only READ packets may reach an arm.")
+        motor, length, instruction, address, *values = body
+        if header != b"\xff\xff" or length != len(values) + 3 or received != checksum(body):
+            raise ValueError("A damaged packet.")
+        if instruction not in (0x02, 0x03):
+            raise ValueError("Only READ and WRITE packets may reach an arm.")
         if motor in SO101_JOINTS.values() and motor not in self.silent:
-            low, high = self.gripper_range if motor == SO101_JOINTS["gripper"] else (0, TICKS_PER_TURN - 1)
-            value = {3: self.model, 9: low, 11: high, 56: self._position(motor)}[address]
-            answer = bytes((motor, size + 2, 0)) + value.to_bytes(size, "little")
+            if instruction == 0x02:
+                [size] = values
+                value = self.model if address == 3 else self._reported(motor) if address == 56 else None
+                stored = self.registers[motor][address] if value is None else value
+                answer = bytes((motor, size + 2, self.fault)) + stored.to_bytes(size, "little")
+            else:
+                if self.before_write is not None:
+                    self.before_write(motor, address)
+                    if self.unplugged:
+                        raise OSError("The board was unplugged.")
+                    if motor in self.silent:
+                        return len(data)
+                self._keep(motor, address, bytes(values))
+                if self.lose_replies:
+                    self.lose_replies -= 1
+                    return len(data)
+                answer = bytes((motor, 2, self.fault or self.write_fault))
             self._reply = b"\xff\xff" + answer + bytes((checksum(answer),))
         return len(data)
+
+    def _keep(self, motor: int, address: int, values: bytes) -> None:
+        if {**self._STORED, **self._LIVE}.get(address) != len(values):
+            raise ValueError(f"Nothing may write to {address}.")
+        if address in self._STORED and self.registers[motor][55]:
+            raise ValueError(f"Motor {motor} is locked.")
+        value = int.from_bytes(values, "little")
+        self.registers[motor][address] = value
+        self.written.append((motor, address, value))
 
     def read(self, size: int = 1, /) -> bytes:
         reply, self._reply = self._reply[:size], self._reply[size:]
@@ -66,7 +120,7 @@ class PretendArm:
 
 class PretendBoards:
     def __init__(self) -> None:
-        self.boards = [Board("PRETEND-1", "pretend-1"), Board("PRETEND-2", "pretend-2")]
+        self.boards = [Board(f"PRETEND-{n}", f"pretend-{n}", f"PRETEND-{n}") for n in (1, 2)]
 
     def present(self) -> list[Board]:
         return self.boards

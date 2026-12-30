@@ -69,6 +69,9 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "joints": JOINTS,
                     "gripper_range": [2020, 3520],
                     "moved": True,
+                    "calibration": None,
+                    "can_calibrate": False,
+                    "unfinished": False,
                 },
                 {
                     "id": "B2",
@@ -79,6 +82,9 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "joints": None,
                     "gripper_range": None,
                     "moved": False,
+                    "calibration": None,
+                    "can_calibrate": False,
+                    "unfinished": False,
                 },
             ],
         }
@@ -193,3 +199,37 @@ def test_an_unreadable_file_counts_as_empty(tmp_path: Path):
     assert places.of("A1") is None
     places.put("A1", LEFT_LEADER)
     assert Places(path).of("A1") == LEFT_LEADER
+
+
+class CalibratingRig(StillRig):
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str, str]] = []
+
+    def calibrate(self, arm: str, attempt: str, action: str) -> None:
+        self.asked.append((arm, attempt, action))
+
+
+def test_leaving_cancels_only_that_pages_attempts(tmp_path: Path):
+    rig = CalibratingRig()
+
+    async def ask(page: ClientConnection, attempt: str, action: str) -> None:
+        request = {"type": "calibrate_arm", "arm": "A1", "attempt": attempt, "action": action}
+        await page.send(json.dumps(request))
+        await asyncio.sleep(0.05)
+
+    async def run() -> None:
+        link = ConsoleLink(rig, Places(tmp_path / "w.json"), computer="b", project="p", console=CONSOLE)
+        async with link.open(0) as port, console(port) as other:
+            await ask(other, "attempt-other", "start")
+            async with console(port) as page:
+                await ask(page, "attempt-mine", "start")
+                await ask(page, "attempt-other", "start")
+                await ask(page, "attempt-other", "save")
+            await asyncio.sleep(0.1)
+            assert rig.asked == [
+                ("A1", "attempt-other", "start"),
+                ("A1", "attempt-mine", "start"),
+                ("A1", "attempt-mine", "cancel"),
+            ]
+
+    asyncio.run(run())
