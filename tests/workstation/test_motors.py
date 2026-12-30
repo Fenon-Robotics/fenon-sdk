@@ -75,12 +75,11 @@ def test_limits_calibration_did_not_write_are_no_range(limits: tuple[int, int]):
     assert MotorBus(arm).measured_range(6) is None
 
 
-def test_every_packet_reaching_an_arm_is_a_read():
+def test_reading_an_arm_never_writes_to_it():
     arm = PretendArm()
     bus = MotorBus(arm)
     for motor in SO101_JOINTS.values():
         assert bus.model_number(motor) == 777
         bus.position(motor)
         bus.measured_range(motor)
-    with pytest.raises(ValueError, match="Only READ"):
-        arm.write(bytes.fromhex("ffff0104032800cf"))
+    assert arm.written == []

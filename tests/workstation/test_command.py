@@ -124,7 +124,11 @@ def test_the_page_opens_only_when_none_shows_the_arms(
 
     async def run() -> None:
         link = ConsoleLink(
-            Rig(PretendBoards()), Places(tmp_path / "w.json"), computer="b", project=PROJECT, console=CONSOLE
+            Rig(PretendBoards(), calibrations=tmp_path),
+            Places(tmp_path / "w.json"),
+            computer="b",
+            project=PROJECT,
+            console=CONSOLE,
         )
         if shown:
             link.arms_shown.set()
@@ -192,7 +196,7 @@ def test_the_console_follows_a_running_workstation(tmp_path: Path):
     from fenon._workstation.places import Places
     from fenon._workstation.rig import Rig
 
-    rig = Rig(PretendBoards())
+    rig = Rig(PretendBoards(), calibrations=tmp_path)
     link = ConsoleLink(
         rig, Places(tmp_path / "workstation.json"), computer="bench", project=PROJECT, console=CONSOLE
     )

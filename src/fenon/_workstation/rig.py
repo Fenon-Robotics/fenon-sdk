@@ -5,6 +5,9 @@ others. A board is an SO-101 when motors 1 to 6 all answer with the model number
 ever the latest complete reading: they are ``None`` from the moment a motor stops answering, so an old pose
 is never passed on as live. A silent board stays open between tries, because reopening one can restart
 whatever is behind it.
+
+A calibration runs on the arm's own thread, so nothing else talks to its motors meanwhile. It ends when the
+arm stops answering, and its outcome stays until the next one starts or it is cancelled.
 """
 
 from __future__ import annotations
@@ -12,14 +15,19 @@ from __future__ import annotations
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
 from typing import Literal
 
+from .calibration import Calibration, CalibrationRefusedError, CalibrationState
 from .config import WORKSTATION_LIMITS
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, MotorBus, MotorSilentError
 from .ports import Board, BoardBusyError, BoardForbiddenError, Boards
 
+CalibrationAction = Literal["start", "set_middle", "save", "cancel"]
 ArmStatus = Literal["looking", "ready", "silent", "busy", "forbidden", "unsupported"]
 
 
@@ -33,6 +41,7 @@ class ArmReading:
     gripper_range: tuple[int, int] | None = None
     moved: bool = False
     motor_models: tuple[int, ...] = ()
+    calibration: CalibrationState | None = None
 
 
 @dataclass
@@ -41,11 +50,15 @@ class _Reader:
     reading: ArmReading
     stop: Event = field(default_factory=Event)
     thread: Thread | None = None
+    actions: SimpleQueue[CalibrationAction] = field(default_factory=lambda: SimpleQueue[CalibrationAction]())
 
 
 class Rig:
-    def __init__(self, boards: Boards, *, monotonic: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, boards: Boards, *, calibrations: Path, monotonic: Callable[[], float] = time.monotonic
+    ) -> None:
         self._boards = boards
+        self._calibrations = calibrations
         self._monotonic = monotonic
         self._readers: dict[str, _Reader] = {}
         self._lock = Lock()
@@ -72,6 +85,12 @@ class Rig:
     def arms(self) -> list[ArmReading]:
         with self._lock:
             return sorted((reader.reading for reader in self._readers.values()), key=lambda arm: arm.id)
+
+    def calibrate(self, arm: str, action: CalibrationAction) -> None:
+        with self._lock:
+            for reader in self._readers.values():
+                if reader.board.id == arm:
+                    reader.actions.put(action)
 
     def _search_loop(self) -> None:
         while not self._stop.is_set():
@@ -138,7 +157,16 @@ class Rig:
             return
         ready = replace(ready, gripper_range=bus.measured_range(SO101_JOINTS["gripper"]))
         history: deque[tuple[float, dict[str, int]]] = deque()
+        _drain(reader.actions)
         while not reader.stop.is_set():
+            action = _next(reader.actions)
+            if action == "start":
+                outcome = self._calibrate(reader, bus, ready)
+                measured = bus.measured_range(SO101_JOINTS["gripper"])
+                ready = replace(ready, gripper_range=measured, calibration=outcome)
+                history.clear()
+            elif action == "cancel":
+                ready = replace(ready, calibration=None)
             joints = {name: bus.position(motor) for name, motor in SO101_JOINTS.items()}
             now = self._monotonic()
             history.append((now, joints))
@@ -146,6 +174,37 @@ class Rig:
                 history.popleft()
             self._report(reader, replace(ready, joints=joints, moved=_moved([seen for _, seen in history])))
             reader.stop.wait(WORKSTATION_LIMITS.read_period_s)
+
+    def _calibrate(self, reader: _Reader, bus: MotorBus, ready: ArmReading) -> CalibrationState | None:
+        calibration = Calibration(bus, arm=reader.board.id, folder=self._calibrations)
+        while not reader.stop.is_set():
+            action = _next(reader.actions)
+            if action == "cancel":
+                return None
+            with suppress(CalibrationRefusedError):
+                if action == "set_middle":
+                    calibration.set_middle()
+                elif action == "save":
+                    calibration.save()
+            if calibration.state.step in ("saved", "failed"):
+                return calibration.state
+            joints = calibration.follow()
+            now = replace(ready, joints=joints, gripper_range=None, calibration=calibration.state)
+            self._report(reader, now)
+            reader.stop.wait(WORKSTATION_LIMITS.read_period_s)
+        return None
+
+
+def _next(actions: SimpleQueue[CalibrationAction]) -> CalibrationAction | None:
+    try:
+        return actions.get_nowait()
+    except Empty:
+        return None
+
+
+def _drain(actions: SimpleQueue[CalibrationAction]) -> None:
+    while _next(actions) is not None:
+        pass
 
 
 def _moved(readings: list[dict[str, int]]) -> bool:

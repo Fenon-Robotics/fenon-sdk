@@ -69,6 +69,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "joints": JOINTS,
                     "gripper_range": [2020, 3520],
                     "moved": True,
+                    "calibration": None,
                 },
                 {
                     "id": "B2",
@@ -79,6 +80,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "joints": None,
                     "gripper_range": None,
                     "moved": False,
+                    "calibration": None,
                 },
             ],
         }
@@ -193,3 +195,37 @@ def test_an_unreadable_file_counts_as_empty(tmp_path: Path):
     assert places.of("A1") is None
     places.put("A1", LEFT_LEADER)
     assert Places(path).of("A1") == LEFT_LEADER
+
+
+class CalibratingRig(StillRig):
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str]] = []
+
+    def calibrate(self, arm: str, action: str) -> None:
+        self.asked.append((arm, action))
+
+
+def test_one_page_calibrates_and_leaving_cancels(tmp_path: Path):
+    rig = CalibratingRig()
+
+    async def run() -> None:
+        link = ConsoleLink(rig, Places(tmp_path / "w.json"), computer="b", project="p", console=CONSOLE)
+
+        async def ask(page: ClientConnection, arm: str, action: str) -> None:
+            await page.send(json.dumps({"type": "calibrate_arm", "arm": arm, "action": action}))
+            await page.ping()
+            await asyncio.sleep(0.05)
+
+        async with link.open(0) as port, console(port) as other:
+            async with console(port) as page:
+                await ask(page, "B2", "start")
+                await ask(page, "A1", "save")
+                assert rig.asked == []
+                await ask(page, "A1", "start")
+                await ask(other, "A1", "start")
+                await ask(other, "A1", "cancel")
+                assert rig.asked == [("A1", "start")]
+            await asyncio.sleep(0.1)
+            assert rig.asked == [("A1", "start"), ("A1", "cancel")]
+
+    asyncio.run(run())

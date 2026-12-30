@@ -1,10 +1,10 @@
 """Reads the bus motors of an SO-101 arm: Feetech STS3215 and Hiwonder HX-30HM.
 
 Both makes share one packet format, register layout and model number (777), as Hiwonder's LeRobot fork
-declares, so one reader serves both. This module can only read: it builds no packet but READ, so it can't
-move an arm, switch its motors on or off, or change what they store. Positions are 0 to 4095 ticks for a
-full turn, with bit 15 as the sign. LeRobot's calibration stores each joint's measured ends as the motor's
-position limits; a whole turn there means it never ran.
+declares, so one reader serves both. ``MotorBus`` only reads: it can't move an arm, switch its motors on or
+off, or change what they store. Only ``calibration.py`` builds a packet that writes. Positions are 0 to 4095
+ticks for a full turn, with bit 15 as the sign. LeRobot's calibration stores each joint's measured ends as
+the motor's position limits; a whole turn there means it never ran.
 """
 
 from __future__ import annotations
@@ -48,12 +48,12 @@ def checksum(body: bytes) -> int:
     return ~sum(body) & 0xFF
 
 
-def _read_packet(motor: int, address: int, size: int) -> bytes:
-    body = bytes((motor, 4, _READ, address, size))
+def packet(motor: int, instruction: int, address: int, values: bytes) -> bytes:
+    body = bytes((motor, len(values) + 3, instruction, address)) + values
     return _HEADER + body + bytes((checksum(body),))
 
 
-def _reply_data(reply: bytes, motor: int, size: int) -> bytes | None:
+def reply_data(reply: bytes, motor: int, size: int) -> bytes | None:
     if len(reply) != size + 6 or not reply.startswith(_HEADER):
         return None
     body, received = reply[2:-1], reply[-1]
@@ -66,24 +66,27 @@ class MotorBus:
     def __init__(self, link: BoardLink) -> None:
         self._link = link
 
-    def _read(self, motor: int, address: int) -> int:
+    def exchange(self, request: bytes, reply_size: int) -> bytes:
+        self._link.reset_input_buffer()
+        self._link.write(request)
+        return self._link.read(reply_size)
+
+    def word(self, motor: int, address: int) -> int:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
-            self._link.reset_input_buffer()
-            self._link.write(_read_packet(motor, address, 2))
-            data = _reply_data(self._link.read(8), motor, 2)
+            data = reply_data(self.exchange(packet(motor, _READ, address, b"\x02"), 8), motor, 2)
             if data is not None:
                 return int.from_bytes(data, "little")
         raise MotorSilentError(f"Motor {motor} didn't answer.")
 
     def model_number(self, motor: int) -> int:
-        return self._read(motor, _MODEL_NUMBER)
+        return self.word(motor, _MODEL_NUMBER)
 
     def position(self, motor: int) -> int:
-        value = self._read(motor, _PRESENT_POSITION)
+        value = self.word(motor, _PRESENT_POSITION)
         return -(value & ~_SIGN_BIT) if value & _SIGN_BIT else value
 
     def measured_range(self, motor: int) -> tuple[int, int] | None:
-        low, high = self._read(motor, _MIN_POSITION), self._read(motor, _MAX_POSITION)
+        low, high = self.word(motor, _MIN_POSITION), self.word(motor, _MAX_POSITION)
         last = TICKS_PER_TURN - 1
         return (low, high) if low < high <= last and (low, high) != (0, last) else None
 

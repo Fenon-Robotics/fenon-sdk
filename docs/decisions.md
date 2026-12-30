@@ -12,6 +12,23 @@ session. The next CLI command can finish that revocation if interrupted. Signing
 An API key would outlive the login and could not be revoked from the device list. The console and API must both
 support the device exchange before users can sign in with it.
 
+## 2026-12-30 Calibration writes nothing before Save, and checks itself
+
+Decision: `calibration.py` follows LeRobot's steps (middle pose, then every joint end to end) but works the values out
+from readings. LeRobot resets the offsets as soon as the middle pose is set; here only the motors' torque is switched off
+until the person saves. Saving keeps the old values in `~/.config/fenon/calibration/previous/`, writes each motor, checks
+that the position it then reports moved by exactly the new offset, reads every value back, and puts the old ones back if
+anything differs. The result is also a file in LeRobot's format, `~/.config/fenon/calibration/<arm>.json`.
+
+Reason: a cancelled calibration, a closed page or a pulled cable must not leave an arm half calibrated. One of Hiwonder's
+register tables disagrees with LeRobot about 0x1F, the offset; the position check settles it on the arm itself.
+
+Rejected: LeRobot's order (leaves new offsets with no ranges when cancelled); depending on LeRobot (about 3 GB on Linux);
+switching torque back on afterwards (the arm would jump to its last goal).
+
+Limits: a cable pulled during the second or so of saving can leave some motors with new values. The program then says the
+old ones aren't back, and the file keeps them. Tried on pretend arms only.
+
 ## 2026-12-30 The gripper's range comes from its own motor
 
 Decision: each arm's `State` carries `gripper_range`, the closed and open ticks held in the gripper motor's minimum and

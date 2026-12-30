@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
 
@@ -47,8 +48,8 @@ def bench(monkeypatch: pytest.MonkeyPatch) -> Bench:
 
 
 @pytest.fixture
-def rig(bench: Bench) -> Iterator[Rig]:
-    rig = Rig(bench)
+def rig(bench: Bench, tmp_path: Path) -> Iterator[Rig]:
+    rig = Rig(bench, calibrations=tmp_path)
     yield rig
     rig.close()
 
@@ -150,3 +151,46 @@ def test_closing_lets_go_of_every_board(bench: Bench, rig: Rig):
     until(rig, lambda found: [a.status for a in found] == ["ready", "ready"])
     rig.close()
     assert all(arm.closed for arm in arms)
+
+
+def step(arms: list[ArmReading]) -> str | None:
+    return arms[0].calibration.step if arms and arms[0].calibration else None
+
+
+def test_an_arm_is_calibrated_while_the_other_stays_live(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    other = bench.add(RIGHT)
+    rig.start()
+    until(rig, lambda arms: [a.status for a in arms] == ["ready", "ready"])
+    rig.calibrate("LEFT", "start")
+    until(rig, lambda arms: step(arms) == "middle")
+    rig.calibrate("LEFT", "set_middle")
+    until(rig, lambda arms: step(arms) == "range")
+    for end in (1000, 3000):
+        arm.positions = {**dict.fromkeys(STILL, end), 5: 2048}
+        until(rig, lambda arms, end=end: arms[0].joints is not None and arms[0].joints["gripper"] == end - 1)
+    rig.calibrate("LEFT", "save")
+    done, live = until(rig, lambda arms: step(arms) == "saved")
+    assert done.gripper_range == (999, 2999)
+    assert live.status == "ready"
+    assert other.written == []
+    rig.calibrate("LEFT", "cancel")
+    until(rig, lambda arms: arms[0].calibration is None)
+
+
+def test_a_cancelled_or_lost_calibration_stores_nothing(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    until(rig, lambda arms: bool(arms) and arms[0].status == "ready")
+    for end in ("cancel", "silence"):
+        rig.calibrate("LEFT", "start")
+        rig.calibrate("LEFT", "set_middle")
+        until(rig, lambda arms: step(arms) == "range")
+        if end == "cancel":
+            rig.calibrate("LEFT", "cancel")
+        else:
+            arm.silent = {3}
+            until(rig, lambda arms: arms[0].status == "silent")
+            arm.silent = set()
+        until(rig, lambda arms: arms[0].status == "ready" and arms[0].calibration is None)
+    assert {address for _, address, _ in arm.written} == {40}
