@@ -59,6 +59,7 @@ class ConsoleLink:
         self._computer = computer
         self._project = project
         self._console = console
+        self.page_joined = asyncio.Event()
 
     def state(self) -> State:
         return State(
@@ -89,6 +90,7 @@ class ConsoleLink:
             yield next(iter(server.sockets)).getsockname()[1]
 
     async def _talk(self, page: ServerConnection) -> None:
+        self.page_joined.set()
         sending = asyncio.create_task(self._send_state(page))
         try:
             with suppress(ConnectionClosed):

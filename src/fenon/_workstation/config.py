@@ -19,6 +19,7 @@ class WorkstationLimits:
     port_users_timeout_s: float = 3.0
     link_host: str = "127.0.0.1"
     link_port: int = 47810
+    page_wait_s: float = 2.5
     state_period_s: float = 1 / 15
     max_message_bytes: int = 4096
 

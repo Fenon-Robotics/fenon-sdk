@@ -12,6 +12,16 @@ session. The next CLI command can finish that revocation if interrupted. Signing
 An API key would outlive the login and could not be revoked from the device list. The console and API must both
 support the device exchange before users can sign in with it.
 
+## 2026-12-30 The workstation command opens its own Console page
+
+Decision: `fenon workstation connect` opens `/<workspace ID>/<project ID>/workstations/this-computer` once the link is
+listening. A page left open from last time retries every second, so the command waits 2.5 seconds and opens nothing when
+one has joined. Its sign-in link adds `for=workstation` and the project, which only choose the approval page's words.
+
+Why: the person has nothing to look up or type. Public IDs keep working when a workspace or project is renamed.
+
+Rejected: always opening a page, which leaves a new tab on every run; sending the page's address from the Console.
+
 ## 2026-12-30 The workstation program reads the motors itself
 
 Decision: `fenon workstation connect` finds the SO-101 arms on this computer and streams their joints to the Console

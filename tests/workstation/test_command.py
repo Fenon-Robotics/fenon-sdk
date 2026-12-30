@@ -15,10 +15,12 @@ import fenon._workstation as workstation
 from fenon import __main__ as cli
 from fenon._core import AuthError, DeviceCredentials, FenonError, save_credentials
 from fenon._workstation import PretendBoards, run_workstation, session
+from fenon._workstation.config import WorkstationLimits
 from fenon._workstation.rig import ArmReading, ArmStatus
 
 CONSOLE = "https://console.fenon.ai"
 PROJECT = "proj_0123456789ab"
+WORKSPACE = "ws_0123456789ab"
 OTHER = "proj_zyxwvtsrqpnm"
 
 
@@ -49,7 +51,7 @@ def account(_: str) -> SimpleNamespace:
     projects = [SimpleNamespace(id=PROJECT, name="One"), SimpleNamespace(id=OTHER, name="Two")]
     catalog = SimpleNamespace(
         user=SimpleNamespace(email="sam@example.com"),
-        workspaces=[SimpleNamespace(name="Acme", projects=projects)],
+        workspaces=[SimpleNamespace(id=WORKSPACE, name="Acme", projects=projects)],
     )
     return SimpleNamespace(projects=lambda token: catalog)
 
@@ -77,10 +79,60 @@ def test_everyone_else_signs_in_first(
     def expired(token: str) -> None:
         raise AuthError("Run `fenon login` again.", code="invalid_credentials")
 
+    def sign_in(args: object, *, purpose: str) -> DeviceCredentials:
+        assert purpose == "workstation"
+        monkeypatch.setattr(cli, "ConsoleSession", account)
+        return signed_in(tmp_path)
+
     monkeypatch.setattr(cli, "ConsoleSession", lambda origin: SimpleNamespace(projects=expired))
-    monkeypatch.setattr(cli, "_login", lambda args: signed_in(tmp_path))
+    monkeypatch.setattr(cli, "_login", sign_in)
     assert cli.main(["workstation", "connect"]) == 0
     assert started.values["console"] == CONSOLE
+    assert started.values["project"] == PROJECT
+
+
+@pytest.mark.parametrize("arguments", [[], ["--no-browser"]])
+def test_the_page_is_this_computer_in_the_chosen_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: Started,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+):
+    opened: list[str] = []
+    signed_in(tmp_path)
+    monkeypatch.setattr(cli, "ConsoleSession", account)
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    assert cli.main(["workstation", "connect", "--project", OTHER, *arguments]) == 0
+    open_page = started.values["open_page"]
+    assert callable(open_page)
+    open_page()
+    page = f"{CONSOLE}/{WORKSPACE}/{OTHER}/workstations/this-computer"
+    assert opened == ([] if arguments else [page])
+    assert page in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("joined", [True, False])
+def test_the_page_opens_only_when_none_has_joined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, joined: bool
+):
+    from fenon._workstation.link import ConsoleLink
+    from fenon._workstation.places import Places
+    from fenon._workstation.rig import Rig
+
+    monkeypatch.setattr(session, "WORKSTATION_LIMITS", WorkstationLimits(page_wait_s=0.05))
+    opened: list[None] = []
+
+    async def run() -> None:
+        link = ConsoleLink(
+            Rig(PretendBoards()), Places(tmp_path / "w.json"), computer="b", project=PROJECT, console=CONSOLE
+        )
+        if joined:
+            link.page_joined.set()
+        await session._open_unless_joined(link, lambda: opened.append(None))
+
+    asyncio.run(run())
+    assert len(opened) == (0 if joined else 1)
 
 
 def test_a_project_the_person_cannot_open_is_refused(
@@ -122,6 +174,7 @@ def test_a_whole_run_on_the_pretend_arms(tmp_path: Path):
                 project=PROJECT,
                 console=CONSOLE,
                 say=say,
+                open_page=lambda: None,
                 port=port,
             )
 
@@ -180,6 +233,7 @@ def test_a_second_workstation_says_one_is_running_and_touches_no_arm(
                 project=PROJECT,
                 console=CONSOLE,
                 say=lambda line: None,
+                open_page=lambda: None,
                 port=taken.getsockname()[1],
             )
         assert searches == []

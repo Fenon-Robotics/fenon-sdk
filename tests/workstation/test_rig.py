@@ -33,7 +33,7 @@ class Bench:
 
     def open(self, board: Board) -> BoardLink:
         self.opened.append(board.id)
-        arm = self.arms[board]
+        arm = self.arms.get(board, OSError("unplugged"))
         if isinstance(arm, OSError):
             raise arm
         return arm
