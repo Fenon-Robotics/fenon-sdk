@@ -34,6 +34,7 @@ class ArmState(BaseModel):
     used_by: str | None
     place: Place | None
     joints: dict[str, int] | None
+    gripper_range: tuple[int, int] | None
     moved: bool
 
 
@@ -87,6 +88,7 @@ class ConsoleLink:
             used_by=arm.used_by,
             place=self._places.of(arm.id),
             joints=arm.joints,
+            gripper_range=arm.gripper_range,
             moved=arm.moved,
         )
 

@@ -23,6 +23,8 @@ class PretendArm:
         self, *, model: int = SO101_MODEL_NUMBER, monotonic: Callable[[], float] = time.monotonic
     ) -> None:
         self.model = model
+        middle = TICKS_PER_TURN // 2
+        self.gripper_range: tuple[int, int] = (middle - _SWAY_TICKS, middle + _SWAY_TICKS)
         self.positions: dict[int, int] | None = None
         self.silent: set[int] = set()
         self.unplugged = False
@@ -45,7 +47,8 @@ class PretendArm:
         if header != b"\xff\xff" or length != 4 or instruction != 0x02 or received != checksum(body):
             raise ValueError("Only READ packets may reach an arm.")
         if motor in SO101_JOINTS.values() and motor not in self.silent:
-            value = {3: self.model, 56: self._position(motor)}[address]
+            low, high = self.gripper_range if motor == SO101_JOINTS["gripper"] else (0, TICKS_PER_TURN - 1)
+            value = {3: self.model, 9: low, 11: high, 56: self._position(motor)}[address]
             answer = bytes((motor, size + 2, 0)) + value.to_bytes(size, "little")
             self._reply = b"\xff\xff" + answer + bytes((checksum(answer),))
         return len(data)

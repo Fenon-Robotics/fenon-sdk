@@ -25,7 +25,7 @@ class StillRig(Rig):
 
     def arms(self) -> list[ArmReading]:
         return [
-            ArmReading("A1", "/dev/a", "ready", joints=JOINTS, moved=True),
+            ArmReading("A1", "/dev/a", "ready", joints=JOINTS, gripper_range=(2020, 3520), moved=True),
             ArmReading("B2", "/dev/b", "busy", used_by="python3.12"),
         ]
 
@@ -67,6 +67,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "used_by": None,
                     "place": None,
                     "joints": JOINTS,
+                    "gripper_range": [2020, 3520],
                     "moved": True,
                 },
                 {
@@ -76,6 +77,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "used_by": "python3.12",
                     "place": None,
                     "joints": None,
+                    "gripper_range": None,
                     "moved": False,
                 },
             ],

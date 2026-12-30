@@ -58,11 +58,25 @@ def test_a_motor_that_never_answers_is_silent():
     assert len(link.sent) == 3
 
 
+def test_a_measured_range_is_read_from_the_motors_own_limits():
+    link = Script(bytes.fromhex("ffff0604007206" + "7d"), bytes.fromhex("ffff060400ea09" + "02"))
+    assert MotorBus(link).measured_range(6) == (1650, 2538)
+    assert link.sent == [bytes.fromhex("ffff0604020902e8"), bytes.fromhex("ffff0604020b02e6")]
+
+
+@pytest.mark.parametrize("limits", [(0, 4095), (0, 0), (2500, 1500)], ids=["whole turn", "none", "reversed"])
+def test_limits_calibration_did_not_write_are_no_range(limits: tuple[int, int]):
+    arm = PretendArm()
+    arm.gripper_range = limits
+    assert MotorBus(arm).measured_range(6) is None
+
+
 def test_every_packet_reaching_an_arm_is_a_read():
     arm = PretendArm()
     bus = MotorBus(arm)
     for motor in SO101_JOINTS.values():
         assert bus.model_number(motor) == 777
         bus.position(motor)
+        bus.measured_range(motor)
     with pytest.raises(ValueError, match="Only READ"):
         arm.write(bytes.fromhex("ffff0104032800cf"))

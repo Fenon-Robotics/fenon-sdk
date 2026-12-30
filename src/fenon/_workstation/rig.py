@@ -30,6 +30,7 @@ class ArmReading:
     status: ArmStatus
     used_by: str | None = None
     joints: dict[str, int] | None = None
+    gripper_range: tuple[int, int] | None = None
     moved: bool = False
     motor_models: tuple[int, ...] = ()
 
@@ -135,6 +136,7 @@ class Rig:
         if set(models) != {SO101_MODEL_NUMBER}:
             self._report(reader, replace(ready, status="unsupported", motor_models=models))
             return
+        ready = replace(ready, gripper_range=bus.measured_range(SO101_JOINTS["gripper"]))
         history: deque[tuple[float, dict[str, int]]] = deque()
         while not reader.stop.is_set():
             joints = {name: bus.position(motor) for name, motor in SO101_JOINTS.items()}

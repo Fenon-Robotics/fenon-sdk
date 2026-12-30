@@ -12,6 +12,20 @@ session. The next CLI command can finish that revocation if interrupted. Signing
 An API key would outlive the login and could not be revoked from the device list. The console and API must both
 support the device exchange before users can sign in with it.
 
+## 2026-12-30 The gripper's range comes from its own motor
+
+Decision: each arm's `State` carries `gripper_range`, the closed and open ticks held in the gripper motor's minimum and
+maximum position limits (registers 9 and 11), or `null` when they are the factory's whole turn. It is read once each time
+an arm starts answering. `LINK_VERSION` stays 1: an older page ignores the field.
+
+Reason: grippers are mounted at different angles, so one fixed range drew some jaws through each other (first office check
+on real arms). LeRobot's calibration writes the range it measured into the motors, so nobody has to type it or find a file.
+
+Rejected: reading LeRobot's calibration file (named by the person, and it may be on another computer); typing the numbers
+in the Console; guessing the range from how far the gripper has moved so far.
+
+Risk: an arm calibrated only in SO101-Studio may hold no range, and then the Console uses its usual one.
+
 ## 2026-12-30 The workstation command opens its own Console page
 
 Decision: `fenon workstation connect` opens `/<workspace ID>/<project ID>/workstations/this-computer` once the link is

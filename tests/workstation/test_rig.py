@@ -64,9 +64,11 @@ def until(rig: Rig, wanted: Callable[[list[ArmReading]], bool]) -> list[ArmReadi
 
 def test_an_arm_is_found_and_followed(bench: Bench, rig: Rig):
     arm = bench.add(LEFT)
+    arm.gripper_range = (2020, 3520)
     rig.start()
     [found] = until(rig, lambda arms: [a.status for a in arms] == ["ready"])
     assert found.joints == dict.fromkeys(SO101_JOINTS, 2048)
+    assert found.gripper_range == (2020, 3520)
     arm.positions = {**STILL, 6: 2900}
     until(rig, lambda arms: arms[0].joints is not None and arms[0].joints["gripper"] == 2900)
 

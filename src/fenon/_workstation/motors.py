@@ -3,7 +3,8 @@
 Both makes share one packet format, register layout and model number (777), as Hiwonder's LeRobot fork
 declares, so one reader serves both. This module can only read: it builds no packet but READ, so it can't
 move an arm, switch its motors on or off, or change what they store. Positions are 0 to 4095 ticks for a
-full turn, with bit 15 as the sign.
+full turn, with bit 15 as the sign. LeRobot's calibration stores each joint's measured ends as the motor's
+position limits; a whole turn there means it never ran.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ TICKS_PER_TURN = 4096
 _HEADER = b"\xff\xff"
 _READ = 0x02
 _MODEL_NUMBER = 3
+_MIN_POSITION = 9
+_MAX_POSITION = 11
 _PRESENT_POSITION = 56
 _SIGN_BIT = 1 << 15
 
@@ -78,6 +81,10 @@ class MotorBus:
     def position(self, motor: int) -> int:
         value = self._read(motor, _PRESENT_POSITION)
         return -(value & ~_SIGN_BIT) if value & _SIGN_BIT else value
+
+    def measured_range(self, motor: int) -> tuple[int, int] | None:
+        low, high = self._read(motor, _MIN_POSITION), self._read(motor, _MAX_POSITION)
+        return (low, high) if low < high and (low, high) != (0, TICKS_PER_TURN - 1) else None
 
     def close(self) -> None:
         self._link.close()
