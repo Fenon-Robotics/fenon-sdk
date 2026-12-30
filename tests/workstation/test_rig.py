@@ -3,11 +3,12 @@
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
 from fenon._workstation import rig as rig_module
+from fenon._workstation.calibration import unfinished_arms
 from fenon._workstation.config import WorkstationLimits
 from fenon._workstation.motors import SO101_JOINTS, BoardLink
 from fenon._workstation.ports import Board, BoardBusyError, BoardForbiddenError
@@ -377,7 +378,7 @@ def test_an_arm_pulled_while_saving_can_be_calibrated_when_it_is_back(bench: Ben
     until(rig, lambda arms: step(arms) == "middle")
 
 
-def test_a_pending_save_shows_on_a_silent_arm_and_follows_its_serial(bench: Bench, rig: Rig, tmp_path: Path):
+def test_a_pending_save_shows_on_a_silent_arm_and_never_on_a_twin(bench: Bench, rig: Rig, tmp_path: Path):
     (tmp_path / "pending").mkdir()
     (tmp_path / "pending" / "LEFT.json").write_text("{}")
     arm = bench.add(LEFT)
@@ -386,8 +387,8 @@ def test_a_pending_save_shows_on_a_silent_arm_and_follows_its_serial(bench: Benc
     [silent] = until(rig, lambda arms: bool(arms) and arms[0].status == "silent")
     assert silent.unfinished
     bench.arms = {Board("1-1", "/dev/left-again", "LEFT"): arm}
-    [moved] = until(rig, lambda arms: [reading.id for reading in arms] == ["1-1"])
-    assert moved.unfinished
+    twin, record = until(rig, lambda arms: [reading.id for reading in arms] == ["1-1", "LEFT"])
+    assert (twin.unfinished, record.unfinished) == (False, True)
 
 
 @pytest.mark.parametrize("stopped_at", range(1, 7))
@@ -478,3 +479,58 @@ def test_unreadable_records_stop_nothing_and_forget_nothing(
     bench.add(RIGHT)
     left, right = until(rig, lambda arms: [arm.status for arm in arms] == ["ready", "ready"])
     assert (left.unfinished, right.unfinished) == (True, False)
+
+
+def test_a_warning_stays_on_while_the_next_save_is_written(bench: Bench, rig: Rig, tmp_path: Path):
+    pending(tmp_path, "LEFT")
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    warned: list[bool] = []
+    arm.before_write = lambda motor, address: warned.append(rig.arms()[0].unfinished)
+    rig.calibrate("LEFT", ONE, "save")
+    until(rig, lambda arms: step(arms) == "saved" and not arms[0].unfinished)
+    assert warned
+    assert all(warned)
+
+
+def test_a_first_save_is_no_warning_while_it_runs(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    warned: list[bool] = []
+
+    def look(motor: int, address: int) -> None:
+        time.sleep(0.003)
+        warned.append(rig.arms()[0].unfinished)
+
+    arm.before_write = look
+    rig.calibrate("LEFT", ONE, "save")
+    until(rig, lambda arms: step(arms) == "saved")
+    assert warned
+    assert not any(warned)
+
+
+def test_an_older_look_at_the_records_never_replaces_a_newer_one(
+    rig: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    looked, go_on = Event(), Event()
+
+    def slow(folder: Path) -> set[str]:
+        found = unfinished_arms(folder)
+        if not looked.is_set():
+            looked.set()
+            go_on.wait(5)
+        return found
+
+    monkeypatch.setattr(rig_module, "unfinished_arms", slow)
+    older = Thread(target=rig.start)
+    older.start()
+    assert looked.wait(5)
+    pending(tmp_path, "LEFT")
+    newer = Thread(target=rig._look_for_unfinished)
+    newer.start()
+    go_on.set()
+    older.join(5)
+    newer.join(5)
+    assert [arm.unfinished for arm in rig.arms()] == [True]

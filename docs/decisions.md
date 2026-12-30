@@ -26,7 +26,7 @@ until the person saves. The rules of a save:
    is tried again, up to three times. This settles on the arm itself what one of Hiwonder's register tables disputes: what 0x1F does.
 4. If anything differs, every motor gets its old values back. How it ended is `saved`, `unwritten`, `restored` or
    `unfinished`, kept until its page is done with it. The arm itself stays unfinished until it is
-   calibrated again.
+   calibrated again; that is read from the records on disk, so it shows with the arm unplugged too.
 5. A page names its attempt, and only that page's connection can steer it. Leaving cancels it at once unless the save has begun; then it
    runs to its end, and Ctrl-C waits for it.
 

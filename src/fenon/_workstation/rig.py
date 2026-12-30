@@ -13,8 +13,8 @@ steer it. Cancelling takes effect at once, before the next motor is switched off
 queued, until saving has begun; then the save runs to its end, and ``close`` waits for it.
 
 An arm whose save never finished, in this run or an earlier one, is ``unfinished`` until it's calibrated
-again. That comes from the records on disk, so it shows with the arm unplugged too. A record that fits several
-boards is shown on its own, never on one of them.
+again. That comes from the records on disk, so it shows with the arm unplugged too. A record whose
+board can't be told for certain is shown on its own. The record a save has just made isn't a warning yet.
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ class ArmReading:
 @dataclass
 class _Attempt:
     id: str
+    was_unfinished: bool
     actions: SimpleQueue[CalibrationAction] = field(default_factory=lambda: SimpleQueue[CalibrationAction]())
     cancelled: Event = field(default_factory=Event)
     saving: Event = field(default_factory=Event)
@@ -63,8 +64,8 @@ class _Attempt:
     ended: bool = False
 
     @property
-    def is_saving(self) -> bool:
-        return self.saving.is_set() and not self.ended
+    def explains_record(self) -> bool:
+        return not self.was_unfinished and not self.ended
 
 
 @dataclass
@@ -88,6 +89,7 @@ class Rig:
         self._attempts: dict[str, _Attempt] = {}
         self._unfinished: set[str] = set()
         self._lock = Lock()
+        self._scan = Lock()
         self._stop = Event()
         self._search: Thread | None = None
 
@@ -128,10 +130,10 @@ class Rig:
             fits = [
                 reader.board.id
                 for reader in self._readers.values()
-                if reader.board.serial is not None and file_name(reader.board.serial) == name
+                if reader.board.is_known_again and file_name(reader.board.id) == name
             ]
             found.add(fits[0] if len(fits) == 1 else name)
-        return {arm for arm in found if arm not in self._attempts or not self._attempts[arm].is_saving}
+        return {arm for arm in found if arm not in self._attempts or not self._attempts[arm].explains_record}
 
     def calibrate(self, arm: str, attempt: str, action: CalibrationAction) -> None:
         with self._lock:
@@ -139,7 +141,9 @@ class Rig:
             if action == "start":
                 fits = [reader for reader in self._readers.values() if reader.board.id == arm]
                 if current is None and len(fits) == 1 and fits[0].reading.can_calibrate:
-                    self._attempts[arm] = fits[0].attempt = _Attempt(attempt)
+                    self._attempts[arm] = fits[0].attempt = _Attempt(
+                        attempt, file_name(arm) in self._unfinished
+                    )
             elif current is not None and current.id == attempt:
                 if action != "cancel":
                     current.actions.put(action)
@@ -160,7 +164,7 @@ class Rig:
                 del self._attempts[reader.board.id]
 
     def _look_for_unfinished(self) -> None:
-        with suppress(OSError):
+        with self._scan, suppress(OSError):
             found = unfinished_arms(self._calibrations)
             with self._lock:
                 self._unfinished = found
