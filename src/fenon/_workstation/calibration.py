@@ -23,6 +23,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote, unquote
 
 from .config import WORKSTATION_LIMITS
 from .motors import SO101_JOINTS, TICKS_PER_TURN, MotorBus, MotorSilentError, packet, reply_data
@@ -143,7 +144,11 @@ def _write_private(path: Path, joints: dict[str, JointCalibration]) -> None:
 
 
 def file_name(arm: str) -> str:
-    return "".join(letter if letter.isalnum() else "_" for letter in arm)
+    return quote(arm, safe="")
+
+
+def arm_named(name: str) -> str:
+    return unquote(name)
 
 
 def unfinished_arms(folder: Path) -> set[str]:
@@ -167,6 +172,7 @@ class Calibration:
         self._at: dict[str, int] = {}
         self._ranges: dict[str, tuple[int, int]] = {}
         self._step: Step = "middle"
+        self.made_record = False
 
     def release(self, may_write: Callable[[], bool] = lambda: True) -> None:
         for motor in SO101_JOINTS.values():
@@ -223,6 +229,7 @@ class Calibration:
             _write_private(previous, self._before)
             if not was_pending:
                 _write_private(self._pending, self._before)
+                self.made_record = True
         except OSError:
             self._step = "unwritten"
             return

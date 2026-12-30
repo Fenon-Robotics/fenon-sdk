@@ -29,7 +29,7 @@ from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
 from typing import Literal
 
-from .calibration import ENDED, Calibration, CalibrationState, file_name, unfinished_arms
+from .calibration import ENDED, Calibration, CalibrationState, arm_named, unfinished_arms
 from .config import WORKSTATION_LIMITS
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, MotorBus, MotorSilentError
 from .ports import Board, BoardBusyError, BoardForbiddenError, Boards
@@ -56,16 +56,16 @@ class ArmReading:
 @dataclass
 class _Attempt:
     id: str
-    was_unfinished: bool
     actions: SimpleQueue[CalibrationAction] = field(default_factory=lambda: SimpleQueue[CalibrationAction]())
     cancelled: Event = field(default_factory=Event)
     saving: Event = field(default_factory=Event)
     state: CalibrationState | None = None
+    made_record: bool = False
     ended: bool = False
 
     @property
     def explains_record(self) -> bool:
-        return not self.was_unfinished and not self.ended
+        return self.made_record and not self.ended
 
 
 @dataclass
@@ -130,9 +130,9 @@ class Rig:
             fits = [
                 reader.board.id
                 for reader in self._readers.values()
-                if reader.board.is_known_again and file_name(reader.board.id) == name
+                if reader.board.is_known_again and reader.board.id == arm_named(name)
             ]
-            found.add(fits[0] if len(fits) == 1 else name)
+            found.add(fits[0] if len(fits) == 1 else arm_named(name))
         return {arm for arm in found if arm not in self._attempts or not self._attempts[arm].explains_record}
 
     def calibrate(self, arm: str, attempt: str, action: CalibrationAction) -> None:
@@ -141,9 +141,7 @@ class Rig:
             if action == "start":
                 fits = [reader for reader in self._readers.values() if reader.board.id == arm]
                 if current is None and len(fits) == 1 and fits[0].reading.can_calibrate:
-                    self._attempts[arm] = fits[0].attempt = _Attempt(
-                        attempt, file_name(arm) in self._unfinished
-                    )
+                    self._attempts[arm] = fits[0].attempt = _Attempt(attempt)
             elif current is not None and current.id == attempt:
                 if action != "cancel":
                     current.actions.put(action)
@@ -262,6 +260,7 @@ class Rig:
                 if not is_wanted():
                     return False
                 attempt.saving.set()
+                attempt.made_record = calibration.made_record
                 attempt.state = replace(calibration.state, step="saving")
                 return True
 

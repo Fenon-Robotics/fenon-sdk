@@ -534,3 +534,17 @@ def test_an_older_look_at_the_records_never_replaces_a_newer_one(
     older.join(5)
     newer.join(5)
     assert [arm.unfinished for arm in rig.arms()] == [True]
+
+
+def test_a_record_found_after_the_start_is_shown(bench: Bench, rig: Rig, tmp_path: Path):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    assert not rig.arms()[0].unfinished
+    pending(tmp_path, "LEFT")
+    until(rig, lambda arms: step(arms) == "range" and arms[0].unfinished)
+    warned: list[bool] = []
+    arm.before_write = lambda motor, address: warned.append(rig.arms()[0].unfinished)
+    rig.calibrate("LEFT", ONE, "save")
+    until(rig, lambda arms: step(arms) == "saved" and not arms[0].unfinished)
+    assert all(warned)

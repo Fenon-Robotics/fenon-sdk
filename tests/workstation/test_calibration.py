@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from fenon._workstation.calibration import Calibration, unfinished_arms
+from fenon._workstation.calibration import Calibration, arm_named, file_name, unfinished_arms
 from fenon._workstation.motors import SO101_JOINTS, MotorBus
 from fenon._workstation.pretend import PretendArm
 
@@ -55,7 +55,7 @@ def test_saving_writes_what_lerobot_would(arm: PretendArm, tmp_path: Path):
     calibration = measured(arm, tmp_path)
     calibration.save()
     assert calibration.state.step == "saved"
-    file = json.loads((tmp_path / "5CE_51.json").read_text())
+    file = json.loads((tmp_path / "5CE%2F51.json").read_text())
     for name, motor in SO101_JOINTS.items():
         offset = MIDDLE[motor] - 2047
         travel = TRAVEL.get(motor)
@@ -161,7 +161,7 @@ def test_an_offset_used_the_other_way_is_caught_however_small(arm: PretendArm, t
     calibration.save()
     assert calibration.state.step == "restored"
     assert stored(arm) == before
-    assert not (tmp_path / "5CE_51.json").exists()
+    assert not (tmp_path / "5CE%2F51.json").exists()
     assert unfinished_arms(tmp_path) == set()
 
 
@@ -225,7 +225,7 @@ def test_a_record_that_will_not_go_never_undoes_a_whole_save(
     monkeypatch.setattr(Path, "unlink", refuse)
     calibration.save()
     assert calibration.state.step == "saved"
-    file = json.loads((tmp_path / "5CE_51.json").read_text())
+    file = json.loads((tmp_path / "5CE%2F51.json").read_text())
     assert file["gripper"]["range_min"] == arm.registers[6][9]
 
 
@@ -246,14 +246,14 @@ def test_an_arm_lost_while_saving_is_unfinished_until_it_is_whole_again(
     arm.before_write = lose
     calibration.save()
     assert calibration.state.step == "unfinished"
-    assert unfinished_arms(tmp_path) == {"5CE_51"}
-    kept = (tmp_path / "pending" / "5CE_51.json").read_text()
+    assert unfinished_arms(tmp_path) == {"5CE%2F51"}
+    kept = (tmp_path / "pending" / "5CE%2F51.json").read_text()
 
     arm.before_write, arm.silent, arm.offset_works = None, set(), False
     again = measured(arm, tmp_path)
     again.save()
     assert again.state.step == "unfinished"
-    assert (tmp_path / "pending" / "5CE_51.json").read_text() == kept
+    assert (tmp_path / "pending" / "5CE%2F51.json").read_text() == kept
 
     arm.offset_works = True
     last = measured(arm, tmp_path)
@@ -287,3 +287,10 @@ def test_saving_needs_the_middle_pose_first(arm: PretendArm, tmp_path: Path):
     calibration.save()
     assert calibration.state.step == "middle"
     assert stored(arm) == before
+
+
+def test_arms_with_much_the_same_serial_keep_their_own_records():
+    names = ["LEFT-A", "LEFT_A", "LEFT A", "LEFT/A", "../A", "LEFT%2FA"]
+    assert len({file_name(name) for name in names}) == len(names)
+    assert [arm_named(file_name(name)) for name in names] == names
+    assert not any("/" in file_name(name) for name in names)
