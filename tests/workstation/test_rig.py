@@ -112,8 +112,7 @@ def test_an_unplugged_arm_is_closed_and_found_again(bench: Bench, rig: Rig):
     until(rig, lambda arms: bool(arms) and arms[0].status == "ready")
     arm.unplugged = True
     del bench.arms[LEFT]
-    until(rig, lambda arms: arms == [])
-    assert arm.closed
+    until(rig, lambda arms: arms == [] and arm.closed)
     bench.add(LEFT)
     until(rig, lambda arms: bool(arms) and arms[0].status == "ready")
 
