@@ -25,7 +25,7 @@ class StillRig(Rig):
 
     def arms(self) -> list[ArmReading]:
         return [
-            ArmReading("A1", "/dev/a", "ready", joints=JOINTS, moved=True),
+            ArmReading("A1", "/dev/a", "ready", joints=JOINTS, gripper_range=(2020, 3520), moved=True),
             ArmReading("B2", "/dev/b", "busy", used_by="python3.12"),
         ]
 
@@ -67,6 +67,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "used_by": None,
                     "place": None,
                     "joints": JOINTS,
+                    "gripper_range": [2020, 3520],
                     "moved": True,
                 },
                 {
@@ -76,6 +77,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "used_by": "python3.12",
                     "place": None,
                     "joints": None,
+                    "gripper_range": None,
                     "moved": False,
                 },
             ],
@@ -142,6 +144,35 @@ def test_an_arm_that_is_not_here_is_never_saved(tmp_path: Path):
 
     talk(path, page)
     assert Places(path).of("Z9") is None
+
+
+def test_a_missing_arm_can_lose_its_place(tmp_path: Path):
+    path = tmp_path / "workstation.json"
+    Places(path).put("Z9", LEFT_LEADER)
+
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            await socket.send(json.dumps({"type": "place_arm", "arm": "Z9", "place": None}))
+            while Places(path).of("Z9") is not None:
+                await socket.recv()
+
+    talk(path, page)
+
+
+def test_only_a_page_showing_this_projects_arms_counts_as_open(tmp_path: Path):
+    async def run() -> None:
+        link = ConsoleLink(
+            StillRig(), Places(tmp_path / "w.json"), computer="b", project="proj_a", console=CONSOLE
+        )
+        async with link.open(0) as port, console(port) as socket:
+            await socket.send(json.dumps({"type": "showing_arms", "project": "proj_b"}))
+            await placed(socket, "A1")
+            await asyncio.sleep(0.1)
+            assert not link.arms_shown.is_set()
+            await socket.send(json.dumps({"type": "showing_arms", "project": "proj_a"}))
+            await asyncio.wait_for(link.arms_shown.wait(), 5)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("message", ["{", '{"type":"write","motor":1}', '{"type":"place_arm","arm":"A1"}'])

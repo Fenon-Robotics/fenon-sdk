@@ -1,4 +1,8 @@
-"""Runs a workstation in the terminal until Ctrl-C: reads the arms, opens the link, says what it finds."""
+"""Runs a workstation in the terminal until Ctrl-C: reads the arms, opens the link, says what it finds.
+
+A Console page left open on these arms from last time joins by itself within a moment, so ``open_page`` is
+called only when none has.
+"""
 
 from __future__ import annotations
 
@@ -41,6 +45,13 @@ def describe(arm: ArmReading) -> str:
             return f"{name}: this arm isn't supported (motor models {models})."
 
 
+async def _open_unless_shown(link: ConsoleLink, open_page: Callable[[], None]) -> None:
+    try:
+        await asyncio.wait_for(link.arms_shown.wait(), WORKSTATION_LIMITS.page_wait_s)
+    except TimeoutError:
+        await asyncio.to_thread(open_page)
+
+
 def run_workstation(
     boards: Boards,
     *,
@@ -49,6 +60,7 @@ def run_workstation(
     project: str,
     console: str,
     say: Callable[[str], None],
+    open_page: Callable[[], None],
     port: int = WORKSTATION_LIMITS.link_port,
 ) -> None:
     rig = Rig(boards)
@@ -58,13 +70,17 @@ def run_workstation(
         async with link.open(port):
             rig.start()
             say("Ready for the Console. Keep this window open while you use the arms. Press Ctrl-C to stop.")
+            opening = asyncio.create_task(_open_unless_shown(link, open_page))
             said: set[str] | None = None
-            while True:
-                await asyncio.sleep(WORKSTATION_LIMITS.search_period_s)
-                lines = {describe(arm) for arm in rig.arms() if arm.status != "looking"} or {_NO_ARMS}
-                for line in sorted(lines - (said or set())):
-                    say(line)
-                said = lines
+            try:
+                while True:
+                    await asyncio.sleep(WORKSTATION_LIMITS.search_period_s)
+                    lines = {describe(arm) for arm in rig.arms() if arm.status != "looking"} or {_NO_ARMS}
+                    for line in sorted(lines - (said or set())):
+                        say(line)
+                    said = lines
+            finally:
+                opening.cancel()
 
     try:
         asyncio.run(run())

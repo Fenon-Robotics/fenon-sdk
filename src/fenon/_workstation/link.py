@@ -2,8 +2,9 @@
 
 It listens on 127.0.0.1 only. The browser names the page's origin, and only the Console the person signed in
 to is let in; a request without an origin is refused too. The program sends ``State`` about 15 times a
-second. The page may send ``PlaceArm``, which only says where an arm stands. ``version`` changes when an
-older page could misread the messages.
+second. The page may say only two things: ``PlaceArm``, where an arm stands, and ``ShowingArms``, which
+project's arms are on screen; other open Console pages don't say that. ``version`` changes when an older page
+could misread the messages.
 """
 
 from __future__ import annotations
@@ -11,9 +12,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.typing import Origin
@@ -33,6 +34,7 @@ class ArmState(BaseModel):
     used_by: str | None
     place: Place | None
     joints: dict[str, int] | None
+    gripper_range: tuple[int, int] | None
     moved: bool
 
 
@@ -52,6 +54,18 @@ class PlaceArm(BaseModel):
     place: Place | None
 
 
+class ShowingArms(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["showing_arms"]
+    project: str
+
+
+_PAGE_MESSAGE: TypeAdapter[PlaceArm | ShowingArms] = TypeAdapter(
+    Annotated[PlaceArm | ShowingArms, Field(discriminator="type")]
+)
+
+
 class ConsoleLink:
     def __init__(self, rig: Rig, places: Places, *, computer: str, project: str, console: str) -> None:
         self._rig = rig
@@ -59,6 +73,7 @@ class ConsoleLink:
         self._computer = computer
         self._project = project
         self._console = console
+        self.arms_shown = asyncio.Event()
 
     def state(self) -> State:
         return State(
@@ -73,6 +88,7 @@ class ConsoleLink:
             used_by=arm.used_by,
             place=self._places.of(arm.id),
             joints=arm.joints,
+            gripper_range=arm.gripper_range,
             moved=arm.moved,
         )
 
@@ -94,14 +110,21 @@ class ConsoleLink:
             with suppress(ConnectionClosed):
                 async for message in page:
                     try:
-                        request = PlaceArm.model_validate_json(message)
+                        request = _PAGE_MESSAGE.validate_json(message)
                     except ValidationError:
                         await page.close(_REFUSED, "Unknown message")
                         return
-                    if any(arm.id == request.arm for arm in self._rig.arms()):
-                        await asyncio.to_thread(self._places.put, request.arm, request.place)
+                    if isinstance(request, PlaceArm):
+                        await self._place(request)
+                    elif request.project == self._project:
+                        self.arms_shown.set()
         finally:
             sending.cancel()
+
+    async def _place(self, request: PlaceArm) -> None:
+        here = any(arm.id == request.arm for arm in self._rig.arms())
+        if here or (request.place is None and self._places.of(request.arm) is not None):
+            await asyncio.to_thread(self._places.put, request.arm, request.place)
 
     async def _send_state(self, page: ServerConnection) -> None:
         with suppress(ConnectionClosed):

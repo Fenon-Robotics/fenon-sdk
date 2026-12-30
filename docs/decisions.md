@@ -12,6 +12,31 @@ session. The next CLI command can finish that revocation if interrupted. Signing
 An API key would outlive the login and could not be revoked from the device list. The console and API must both
 support the device exchange before users can sign in with it.
 
+## 2026-12-30 The gripper's range comes from its own motor
+
+Decision: each arm's `State` carries `gripper_range`, the closed and open ticks held in the gripper motor's minimum and
+maximum position limits (registers 9 and 11), or `null` when they are the factory's whole turn, equal, reversed or past
+4095. It is read once each time an arm starts answering, so a new calibration shows after the arm reconnects, stops
+answering for a moment, or the command restarts. `LINK_VERSION` stays 1: an older page ignores the field.
+
+Reason: grippers are mounted at different angles, so one fixed range drew some jaws through each other (first office check
+on real arms). LeRobot's calibration writes the range it measured into the motors, so nobody has to type it or find a file.
+
+Rejected: reading LeRobot's calibration file (named by the person, and it may be on another computer); typing the numbers
+in the Console; guessing the range from how far the gripper has moved so far.
+
+Risk: an arm calibrated only in SO101-Studio may hold no range, and then the Console uses its usual one.
+
+## 2026-12-30 The workstation command opens its own Console page
+
+Decision: `fenon workstation connect` opens `/<workspace ID>/<project ID>/workstations/this-computer` once the link is
+listening. A page left open from last time retries every second, so the command waits 2.5 seconds and opens nothing when
+one says it is showing this project's arms; the Workstations list, or another project's tab, doesn't count. Its sign-in link adds `for=workstation` and the project, which only choose the approval page's words.
+
+Why: the person has nothing to look up or type. Public IDs keep working when a workspace or project is renamed.
+
+Rejected: always opening a page, which leaves a new tab on every run; sending the page's address from the Console.
+
 ## 2026-12-30 The workstation program reads the motors itself
 
 Decision: `fenon workstation connect` finds the SO-101 arms on this computer and streams their joints to the Console

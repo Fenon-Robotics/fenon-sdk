@@ -31,6 +31,7 @@ else:
     import fcntl
 
 PROJECT_ID = re.compile(r"proj_[0123456789abcdefghjkmnpqrstvwxyz]{12}")
+WORKSPACE_ID = re.compile(r"ws_[0123456789abcdefghjkmnpqrstvwxyz]{12}")
 _TOKEN = re.compile(r"[!-~]+")
 _Model = TypeVar("_Model", bound=BaseModel)
 _GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
@@ -231,6 +232,7 @@ class _Project(BaseModel):
 
 
 class _Workspace(BaseModel):
+    id: str = Field(pattern=WORKSPACE_ID.pattern)
     name: str
     projects: list[_Project]
 

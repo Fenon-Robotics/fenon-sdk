@@ -178,7 +178,9 @@ def test_interrupted_login_preserves_the_usable_session(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "credential_path", lambda: path)
-    monkeypatch.setattr(cli, "_choose", lambda *args: (PROJECT, "developer@example.com"))
+    monkeypatch.setattr(
+        cli, "_choose", lambda *args: cli._Choice("ws_0123456789ab", PROJECT, "One", "developer@example.com")
+    )
     monkeypatch.setattr(cli, "ConsoleSession", lambda *args: console)
     monkeypatch.setattr(device, "ConsoleSession", lambda *args: console)
     monkeypatch.setattr(cli, "save_credentials", interrupt)
