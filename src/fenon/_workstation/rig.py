@@ -1,0 +1,151 @@
+"""The arms plugged into this computer, found and read continuously.
+
+One thread looks for boards; each board has its own thread, so a slow or unplugged one never holds up the
+others. A board is an SO-101 when motors 1 to 6 all answer with the model number we know. Joints are only
+ever the latest complete reading: they are ``None`` from the moment a motor stops answering, so an old pose
+is never passed on as live. A silent board stays open between tries, because reopening one can restart
+whatever is behind it.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from threading import Event, Lock, Thread
+from typing import Literal
+
+from .config import WORKSTATION_LIMITS
+from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, MotorBus, MotorSilentError
+from .ports import Board, BoardBusyError, BoardForbiddenError, Boards
+
+ArmStatus = Literal["looking", "ready", "silent", "busy", "forbidden", "unsupported"]
+
+
+@dataclass(frozen=True)
+class ArmReading:
+    id: str
+    device: str
+    status: ArmStatus
+    used_by: str | None = None
+    joints: dict[str, int] | None = None
+    moved: bool = False
+
+
+@dataclass
+class _Reader:
+    board: Board
+    reading: ArmReading
+    stop: Event = field(default_factory=Event)
+    thread: Thread | None = None
+
+
+class Rig:
+    def __init__(self, boards: Boards, *, monotonic: Callable[[], float] = time.monotonic) -> None:
+        self._boards = boards
+        self._monotonic = monotonic
+        self._readers: dict[str, _Reader] = {}
+        self._lock = Lock()
+        self._stop = Event()
+        self._search: Thread | None = None
+
+    def start(self) -> None:
+        self._search = Thread(target=self._search_loop, name="fenon-arm-search", daemon=True)
+        self._search.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._search is not None:
+            self._search.join(WORKSTATION_LIMITS.stop_timeout_s)
+        with self._lock:
+            readers = list(self._readers.values())
+            self._readers.clear()
+        for reader in readers:
+            reader.stop.set()
+        for reader in readers:
+            if reader.thread is not None:
+                reader.thread.join(WORKSTATION_LIMITS.stop_timeout_s)
+
+    def arms(self) -> list[ArmReading]:
+        with self._lock:
+            return sorted((reader.reading for reader in self._readers.values()), key=lambda arm: arm.id)
+
+    def _search_loop(self) -> None:
+        while not self._stop.is_set():
+            self._follow({board.device: board for board in self._boards.present()})
+            self._stop.wait(WORKSTATION_LIMITS.search_period_s)
+
+    def _follow(self, present: dict[str, Board]) -> None:
+        with self._lock:
+            for device, reader in list(self._readers.items()):
+                if present.get(device) != reader.board:
+                    reader.stop.set()
+                    del self._readers[device]
+            for device, board in present.items():
+                if device not in self._readers:
+                    reader = _Reader(board, ArmReading(board.id, device, "looking"))
+                    reader.thread = Thread(
+                        target=self._read_loop, args=(reader,), name=f"fenon-arm-{board.id}", daemon=True
+                    )
+                    self._readers[device] = reader
+                    reader.thread.start()
+
+    def _read_loop(self, reader: _Reader) -> None:
+        while not reader.stop.is_set():
+            self._read_board(reader)
+            reader.stop.wait(WORKSTATION_LIMITS.search_period_s)
+
+    def _report(self, reader: _Reader, reading: ArmReading) -> None:
+        with self._lock:
+            reader.reading = reading
+
+    def _read_board(self, reader: _Reader) -> None:
+        waiting = ArmReading(reader.board.id, reader.board.device, "silent")
+        try:
+            bus = MotorBus(self._boards.open(reader.board))
+        except BoardBusyError as error:
+            self._report(reader, replace(waiting, status="busy", used_by=error.program))
+            return
+        except BoardForbiddenError:
+            self._report(reader, replace(waiting, status="forbidden"))
+            return
+        except OSError:
+            self._report(reader, waiting)
+            return
+        try:
+            while not reader.stop.is_set():
+                try:
+                    self._read_arm(reader, bus)
+                except MotorSilentError:
+                    self._report(reader, waiting)
+                reader.stop.wait(WORKSTATION_LIMITS.search_period_s)
+        except OSError:
+            self._report(reader, waiting)
+        finally:
+            bus.close()
+
+    def _read_arm(self, reader: _Reader, bus: MotorBus) -> None:
+        ready = ArmReading(reader.board.id, reader.board.device, "ready")
+        if {bus.model_number(motor) for motor in SO101_JOINTS.values()} != {SO101_MODEL_NUMBER}:
+            self._report(reader, replace(ready, status="unsupported"))
+            return
+        history: deque[tuple[float, dict[str, int]]] = deque()
+        while not reader.stop.is_set():
+            joints = {name: bus.position(motor) for name, motor in SO101_JOINTS.items()}
+            now = self._monotonic()
+            history.append((now, joints))
+            while now - history[0][0] > WORKSTATION_LIMITS.moved_window_s:
+                history.popleft()
+            self._report(reader, replace(ready, joints=joints, moved=_moved([seen for _, seen in history])))
+            reader.stop.wait(WORKSTATION_LIMITS.read_period_s)
+
+
+def _moved(readings: list[dict[str, int]]) -> bool:
+    half = TICKS_PER_TURN // 2
+    first = readings[0]
+    return any(
+        abs((joints[name] - first[name] + half) % TICKS_PER_TURN - half) > WORKSTATION_LIMITS.moved_ticks
+        for joints in readings
+        for name in first
+    )

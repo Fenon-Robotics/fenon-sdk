@@ -73,6 +73,13 @@ def test_live_imports_only_the_core_and_itself() -> None:
         assert outside == set(), (module, outside)
 
 
+def test_the_workstation_imports_only_the_core_and_itself() -> None:
+    allowed = ("fenon._core", "fenon._workstation")
+    for module, imports in modules_under("fenon/_workstation").items():
+        outside = {name for name in imports if name.startswith("fenon") and not name.startswith(allowed)}
+        assert outside == set(), (module, outside)
+
+
 def test_only_the_live_media_modules_import_aiortc_or_av() -> None:
     media = {"fenon/_live/encoder.py", "fenon/_live/source.py", "fenon/_live/transport.py"}
     for module, imports in modules_under("fenon").items():
@@ -80,15 +87,16 @@ def test_only_the_live_media_modules_import_aiortc_or_av() -> None:
         assert not third_party or module in media, (module, third_party)
 
 
-def test_importing_fenon_loads_aiortc_and_av_only_on_the_first_live_call() -> None:
+def test_importing_fenon_loads_neither_media_nor_workstation_packages() -> None:
     script = (
-        "import sys, fenon; print(sorted({'aiortc', 'av'} & {name.split('.')[0] for name in sys.modules}))"
+        "import sys, fenon; lazy = {'aiortc', 'av', 'serial', 'websockets'}; "
+        "print(sorted(lazy & {name.split('.')[0] for name in sys.modules}))"
     )
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "[]"
 
 
-@pytest.mark.parametrize("package", ["fenon._core", "fenon._live"])
+@pytest.mark.parametrize("package", ["fenon._core", "fenon._live", "fenon._workstation"])
 def test_packages_are_used_only_through_their_interface(package: str) -> None:
     folder = ROOT / "src" / Path(*package.split("."))
     inside = {path.stem for path in folder.iterdir() if path.suffix == ".py" or path.is_dir()}

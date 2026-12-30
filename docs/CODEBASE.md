@@ -30,7 +30,7 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `_core/__init__.py` | `_core` | The package's interface: everything `_live`, `models` and the client use (errors, HTTP clients, `Runtime`, `LIMITS`, `Settings`, logging, `upload_file`, `VIDEO_CONTENT_TYPES`, `create_run`, `Job`, `RunOutput`, `ContractSupport`, `Run`, `Usage`, `parse_contract`). Nothing outside `_core` imports its modules (`tests/test_package.py`) | `_core.*` | built |
 | `_core/http.py` | `_core` | API client and storage client: auth, retries on the error body's `retryable` (status rule only without one), hints, idempotency keys, per-call overrides, response parsing; streamed downloads (`download_to`); local file checks (`measure_upload_file`); uses `httpx2` for the public API and storage | `_version`, `_core.config`, `_core.errors`, `_core.logs`, `_core.settings`, `httpx2`, `pydantic` | built |
 | `_core/settings.py` | `_core` | `Settings`: what a user may set (`FENON_API_KEY`, `FENON_BASE_URL`, `FENON_LOG`) | `_core.config`, `pydantic_settings` | built |
-| `_core/device.py`, `__main__.py` | CLI auth | Device grant, project selection, private credentials scoped to the API URL, JWT exchange and terminal commands | stdlib, `httpx2`, `pydantic` | built |
+| `_core/device.py`, `__main__.py` | CLI auth | Device grant, project selection, private credentials scoped to the API URL, JWT exchange and terminal commands (`login`, `logout`, `projects use`, `workstation connect`) | stdlib, `httpx2`, `pydantic`; `__main__.py` also `_workstation` | built |
 | `_core/config.py` | `_core` | Fixed values of the core services (`Limits`, `LIMITS`: timeouts, retries, storage waits, uploads, polling) and the provisional `DEFAULT_BASE_URL` | stdlib | built |
 | `_core/contract.py` | `_core` | `parse_contract`: strict validation against generated contract types, shared by live and models; `contract_mismatch` names fields, never values, and the pinned `API_CONTRACT_VERSION` | `_core.errors`, `_core._generated`, `pydantic` | built |
 | `_core/errors.py` | `_core` | `FenonError` (with `.job`) and subclasses, including `SessionLimitError`; API and gateway error mapping, by code then status | stdlib; `_core.runs` for type checking only | built |
@@ -48,6 +48,15 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `_live/source.py` | `_live` | `VideoFile` → `VideoInfo`, `SourceFrame`s: every frame, upright (display matrix, as ffmpeg's autorotate), even-sized yuv420p, rebased times; `Pacer` | `_core`, `av` | built |
 | `_live/transport.py` | `_live` | `LiveTransport`: the aiortc peer (H.264 track of encoded frames, `results` channel, ICE servers, connection state) | `_core`, `_live._generated`, `_live.config`, `_live.encoder`, `aiortc`, `av` | built |
 | `_live/_generated.py` | codegen | Live-session shapes from the pinned fenon-api contract (subset; secrets `repr=False`; `API_CONTRACT_VERSION`) | `pydantic` | built |
+| `_workstation/__init__.py` | `_workstation` | Interface: `run_workstation`, `UsbBoards`, `PretendBoards`. Imported only when `fenon workstation connect` runs; nothing outside the package imports its modules | `_workstation.*` | built |
+| `_workstation/config.py` | `_workstation` | `WorkstationLimits`, `WORKSTATION_LIMITS`: motor bus, arm search and local link values | stdlib | built |
+| `_workstation/motors.py` | `_workstation` | `MotorBus`: reads model number and position from Feetech STS3215 and Hiwonder HX-30HM motors; can only build READ packets; `SO101_JOINTS`; the `BoardLink` a serial port or pretend arm satisfies | `_workstation.config` | built |
+| `_workstation/ports.py` | `_workstation` | `UsbBoards`: which USB boards to open, their stable IDs, and why one can't be opened (`BoardBusyError` with the program's name, `BoardForbiddenError`) | `_workstation.config`, `_workstation.motors`, `serial` (when used) | built |
+| `_workstation/rig.py` | `_workstation` | `Rig`: finds arms and follows each on its own thread; `ArmReading` (status, live joints, whether it is being moved) | `_workstation.config`, `_workstation.motors`, `_workstation.ports` | built |
+| `_workstation/places.py` | `_workstation` | `Places`: which arm stands where, saved in `~/.config/fenon/workstation.json` | `pydantic` | built |
+| `_workstation/link.py` | `_workstation` | `ConsoleLink`: the WebSocket on `127.0.0.1:47810` for one exact Console origin; its messages `State` and `PlaceArm` and their `LINK_VERSION` | `_workstation.*`, `pydantic`, `websockets` | built |
+| `_workstation/pretend.py` | `_workstation` | `PretendArm`, `PretendBoards`: arms that answer real motor packets, for tests and the hidden `--pretend` | `_workstation.motors`, `_workstation.ports` | built |
+| `_workstation/session.py` | `_workstation` | `run_workstation`: the command's run until Ctrl-C and what the terminal says | `_core`, `_workstation.*` | built |
 | `models/__init__.py` | `models` | Package marker; docstring only | — | built |
 | `models/pose/__init__.py` | `models.pose` | `Pose` (`client.pose`), `hand(...)` (recorded by default, `video=True`, live refused while switched off), contract → job registry | `models.pose.base`, `models.pose.hamer`, `_core` | built |
 | `models/pose/base.py` | `models.pose` | Shared by any pose model: `RECORDED`/`LIVE`, `LIVE_MODE_AVAILABLE` (off until live mode ships), `prepare_video` | `_core` | built |
@@ -70,7 +79,7 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `_wire.py` | Scripted local HTTP server on `127.0.0.1` for end-to-end tests (test double, tests only) | built |
 | `e2e/test_lifecycle.py` | Upload → run → polls → output, a failed run, a refused contract and Ctrl-C, over real sockets | built |
 | `core/test_logs.py` | `FENON_LOG` and secret redaction | built |
-| `test_package.py` | Version, entry point, layering (static import graph: `_core` imports nothing above it; `_live` imports only `_core` and itself; `_core` and `_live` are used only through their `__init__` interface; aiortc and av only in `_live/encoder.py`, `_live/source.py` and `_live/transport.py`; `import fenon` loads neither), contract hash, generated types | built |
+| `test_package.py` | Version, entry point, layering (static import graph: `_core` imports nothing above it; `_live` imports only `_core` and itself; `_workstation` imports only `_core` and itself; `_core`, `_live` and `_workstation` are used only through their `__init__` interface; aiortc and av only in `_live/encoder.py`, `_live/source.py` and `_live/transport.py`; `import fenon` loads neither, nor pyserial or websockets), contract hash, generated types | built |
 | `test_client.py` | `Fenon` and `client.pose.hand` end to end on mock transports, including the 402 credit refusal after upload | built |
 | `test_surface.py` | The public surface and signatures | built |
 | `models/pose/test_base.py` | `prepare_video` | built |
@@ -86,6 +95,8 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `live/test_results.py` | Parsing, ordering, matching by media time, unmatched results, gaps, contract mismatches | built |
 | `live/test_runner.py` | The runner on fake media: new sessions, refusals, lost connections, early ends, Ctrl-C, Jupyter, contract mismatches | built |
 | `models/pose/test_hamer_live.py` | Typed live frames, the shared `Hand` (schemas compared), `save`, `pose.hand(mode="live")` on fake media, the missing extra | built |
+| `workstation/test_motors.py`, `test_ports.py`, `test_rig.py` | Packets byte for byte and READ only; which boards are opened and why one isn't; arms found, moved, silent, unplugged, busy, unsupported | built |
+| `workstation/test_link.py`, `test_command.py` | The link over real sockets (every other origin refused, places, unknown messages); sign-in and project choice, and a whole run on pretend arms | built |
 | `live_stack/test_runner_stack.py` | Opt-in: `run_file` on the committed clips and the public call against the echo engine | built |
 | `live/test_source.py` | Every frame in order, rotation against ffmpeg's references, even cropping, size changes, refused files, pacing | built |
 | `live/fixtures/` | Tiny clips made once with ffmpeg (rotated 90/180/270 with ffmpeg's upright first frames, mirrored, odd-sized, audio-only, size change); binary | built |

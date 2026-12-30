@@ -1,0 +1,75 @@
+"""Runs a workstation in the terminal until Ctrl-C: reads the arms, opens the link, says what it finds."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+from collections.abc import Callable
+from pathlib import Path
+
+from .._core import FenonError
+from .config import WORKSTATION_LIMITS
+from .link import ConsoleLink
+from .places import Places
+from .ports import Boards
+from .rig import ArmReading, Rig
+
+_NO_ARMS = "No arms found yet. Check the USB cable and the arm's power."
+
+
+def describe(arm: ArmReading) -> str:
+    name = f"Arm {arm.id}"
+    match arm.status:
+        case "looking":
+            return f"{name}: looking"
+        case "ready":
+            return f"{name}: SO-101 connected"
+        case "silent":
+            return f"{name}: not answering. Check its power."
+        case "busy":
+            return f"{name}: in use by {arm.used_by or 'another program'}. Close it, and this will carry on."
+        case "forbidden":
+            return (
+                f"{name}: this user can't open {arm.device}. On Linux, run "
+                "`sudo usermod -aG dialout $USER`, then sign out and in."
+            )
+        case "unsupported":
+            return f"{name}: this arm isn't supported."
+
+
+def run_workstation(
+    boards: Boards,
+    *,
+    places: Path,
+    computer: str,
+    project: str,
+    console: str,
+    say: Callable[[str], None],
+    port: int = WORKSTATION_LIMITS.link_port,
+) -> None:
+    rig = Rig(boards)
+    link = ConsoleLink(rig, Places(places), computer=computer, project=project, console=console)
+
+    async def run() -> None:
+        async with link.open(port):
+            say("Ready for the Console. Keep this window open while you use the arms. Press Ctrl-C to stop.")
+            said: set[str] | None = None
+            while True:
+                await asyncio.sleep(WORKSTATION_LIMITS.search_period_s)
+                lines = {describe(arm) for arm in rig.arms() if arm.status != "looking"} or {_NO_ARMS}
+                for line in sorted(lines - (said or set())):
+                    say(line)
+                said = lines
+
+    rig.start()
+    try:
+        asyncio.run(run())
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            raise FenonError(
+                "A workstation is already running on this computer. Use that window, or stop it first.",
+                code="workstation_running",
+            ) from None
+        raise
+    finally:
+        rig.close()

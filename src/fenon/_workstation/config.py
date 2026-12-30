@@ -1,0 +1,26 @@
+"""Fixed values of the workstation program: motor bus, arm search and local link. Not user settings."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class WorkstationLimits:
+    baud_rate: int = 1_000_000
+    reply_timeout_s: float = 0.02
+    read_attempts: int = 3
+    board_vendor_ids: frozenset[int] = frozenset({0x1A86})
+    search_period_s: float = 1.0
+    read_period_s: float = 0.05
+    stop_timeout_s: float = 2.0
+    moved_window_s: float = 1.0
+    moved_ticks: int = 40
+    port_users_timeout_s: float = 3.0
+    link_host: str = "127.0.0.1"
+    link_port: int = 47810
+    state_period_s: float = 1 / 15
+    max_message_bytes: int = 4096
+
+
+WORKSTATION_LIMITS = WorkstationLimits()
