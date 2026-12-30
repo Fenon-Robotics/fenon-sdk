@@ -53,18 +53,24 @@ def packet(motor: int, instruction: int, address: int, values: bytes) -> bytes:
     return _HEADER + body + bytes((checksum(body),))
 
 
-def reply_data(reply: bytes, motor: int, size: int) -> bytes | None:
+def reply_data(reply: bytes, motor: int, size: int, *, sound: bool = False) -> bytes | None:
     if len(reply) != size + 6 or not reply.startswith(_HEADER):
         return None
     body, received = reply[2:-1], reply[-1]
     if body[0] != motor or body[1] != size + 2 or checksum(body) != received:
         return None
+    if sound and body[2]:
+        return None
     return body[3:]
 
 
 class MotorBus:
-    def __init__(self, link: BoardLink) -> None:
+    def __init__(self, link: BoardLink, *, sound: bool = False) -> None:
         self._link = link
+        self._sound = sound
+
+    def strictly(self) -> MotorBus:
+        return MotorBus(self._link, sound=True)
 
     def exchange(self, request: bytes, reply_size: int) -> bytes:
         self._link.reset_input_buffer()
@@ -73,9 +79,8 @@ class MotorBus:
 
     def number(self, motor: int, address: int, size: int = 2) -> int:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
-            data = reply_data(
-                self.exchange(packet(motor, _READ, address, bytes((size,))), size + 6), motor, size
-            )
+            reply = self.exchange(packet(motor, _READ, address, bytes((size,))), size + 6)
+            data = reply_data(reply, motor, size, sound=self._sound)
             if data is not None:
                 return int.from_bytes(data, "little")
         raise MotorSilentError(f"Motor {motor} didn't answer.")

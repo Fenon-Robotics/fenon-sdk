@@ -20,15 +20,18 @@ until the person saves. The rules of a save:
 
 1. The old values go into `~/.config/fenon/calibration/previous/` and a record in `pending/` before the first write. The
    record goes when the arm holds one whole calibration, so a save cut short is found on the next run.
-2. Every write is read back; a reply alone proves nothing, and a lost one is harmless.
-3. Each motor gets a trial offset 500 ticks away first, and its position must move by exactly that. This settles on the arm
-   itself what one of Hiwonder's register tables disputes: what 0x1F does.
+2. Every write is read back; a reply alone proves nothing, and a lost one is harmless. A motor that reports a fault isn't
+   trusted.
+3. Each motor gets a trial offset of +500 and then -500 ticks first, and its position must move by exactly that; a nudge
+   is tried again, up to three times. This settles on the arm itself what one of Hiwonder's register tables disputes: what 0x1F does.
 4. If anything differs, every motor gets its old values back. How it ended is `saved`, `unwritten`, `restored` or
-   `unfinished`, and the last is kept until someone has seen it.
-5. A page names its attempt, and only that ID can steer it. Leaving cancels it at once unless the save has begun; then it
+   `unfinished`, kept until its page is done with it. The arm itself stays unfinished until it is
+   calibrated again.
+5. A page names its attempt, and only that page's connection can steer it. Leaving cancels it at once unless the save has begun; then it
    runs to its end, and Ctrl-C waits for it.
 
-The result is also a file in LeRobot's format, `~/.config/fenon/calibration/<arm>.json`. The operating mode isn't touched.
+The result is also a file in LeRobot's format, `~/.config/fenon/calibration/<arm>.json`. The operating mode isn't touched. A
+board without a serial number of its own can't be calibrated: its record couldn't be matched to it after a restart.
 
 Reason: a cancelled calibration, a closed page or a pulled cable must not leave an arm half calibrated without saying so.
 

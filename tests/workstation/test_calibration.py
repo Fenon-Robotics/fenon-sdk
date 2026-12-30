@@ -163,6 +163,61 @@ def test_an_offset_used_the_other_way_is_caught_however_small(arm: PretendArm, t
     assert not is_unfinished(tmp_path, "5CE/51")
 
 
+@pytest.mark.parametrize(("sign", "middle"), [(-1, 2007), (1, 2087)])
+def test_an_offset_wrong_for_one_sign_only_is_caught(arm: PretendArm, tmp_path: Path, sign: int, middle: int):
+    still = dict.fromkeys(MOTORS, middle)
+    for motor in MOTORS:
+        arm.registers[motor][OFFSET] = 0
+    arm.positions = dict(still)
+    calibration = begin(arm, tmp_path)
+    calibration.set_middle()
+    for motor in TRAVEL:
+        for ticks in (300, 600, 300, 0):
+            arm.positions = {**still, motor: middle + ticks}
+            calibration.follow()
+    arm.broken_sign = sign
+    calibration.save()
+    assert calibration.state.step == "restored"
+
+
+def test_a_motor_reporting_a_fault_is_never_called_saved(arm: PretendArm, tmp_path: Path):
+    calibration = measured(arm, tmp_path)
+    arm.fault = 0x20
+    calibration.save()
+    assert calibration.state.step == "unfinished"
+
+
+def test_a_nudge_while_saving_is_tried_again(arm: PretendArm, tmp_path: Path):
+    calibration = measured(arm, tmp_path)
+    nudged = False
+
+    def nudge(motor: int, address: int) -> None:
+        nonlocal nudged
+        if motor == 3 and address == OFFSET and not nudged:
+            nudged = True
+            arm.positions = {**MIDDLE, 3: MIDDLE[3] + 150}
+
+    arm.before_write = nudge
+    calibration.save()
+    assert nudged
+    assert calibration.state.step == "saved"
+
+
+def test_a_record_that_will_not_go_never_undoes_a_whole_save(
+    arm: PretendArm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    calibration = measured(arm, tmp_path)
+
+    def refuse(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    calibration.save()
+    assert calibration.state.step == "saved"
+    file = json.loads((tmp_path / "5CE_51.json").read_text())
+    assert file["gripper"]["range_min"] == arm.registers[6][9]
+
+
 @pytest.mark.parametrize("at", range(1, 40, 3))
 def test_an_arm_lost_while_saving_is_unfinished_until_it_is_whole_again(
     arm: PretendArm, tmp_path: Path, at: int

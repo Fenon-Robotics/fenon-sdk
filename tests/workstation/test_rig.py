@@ -14,8 +14,8 @@ from fenon._workstation.ports import Board, BoardBusyError, BoardForbiddenError
 from fenon._workstation.pretend import PretendArm
 from fenon._workstation.rig import ArmReading, Rig
 
-LEFT = Board("LEFT", "/dev/left")
-RIGHT = Board("RIGHT", "/dev/right")
+LEFT = Board("LEFT", "/dev/left", "LEFT")
+RIGHT = Board("RIGHT", "/dev/right", "RIGHT")
 STILL = dict.fromkeys(SO101_JOINTS.values(), 2048)
 
 
@@ -249,7 +249,7 @@ def test_closing_waits_for_a_save_to_end(bench: Bench, rig: Rig, monkeypatch: py
     assert [(arm.registers[m][9], arm.registers[m][55]) for m in (1, 6)] == [(999, 1), (999, 1)]
 
 
-def test_how_a_save_ended_outlives_the_arm_and_the_run(bench: Bench, rig: Rig, tmp_path: Path):
+def test_an_unfinished_save_is_shown_until_the_arm_is_whole(bench: Bench, rig: Rig, tmp_path: Path):
     arm = bench.add(LEFT)
     rig.start()
     measure(arm, rig)
@@ -262,18 +262,80 @@ def test_how_a_save_ended_outlives_the_arm_and_the_run(bench: Bench, rig: Rig, t
     arm.before_write = pull
     rig.calibrate("LEFT", ONE, "save")
     until(rig, lambda arms: step(arms) == "unfinished")
-    time.sleep(0.05)
+    until(rig, lambda arms: arms[0].status == "silent")
     [gone] = rig.arms()
-    assert (gone.status, step([gone])) == ("silent", "unfinished")
+    assert (gone.unfinished, step([gone])) == (True, "unfinished")
+    rig.calibrate("LEFT", ONE, "cancel")
+    [gone] = rig.arms()
+    assert (gone.unfinished, gone.calibration) == (True, None)
     rig.close()
 
     arm.before_write, arm.unplugged = None, False
     bench.arms[LEFT] = arm
     later = Rig(bench, calibrations=tmp_path)
     later.start()
-    [found] = until(later, lambda arms: step(arms) == "unfinished" and arms[0].status == "ready")
-    assert found.gripper_range is None
-    measure(arm, later, TWO)
-    later.calibrate("LEFT", TWO, "save")
-    until(later, lambda arms: step(arms) == "saved" and arms[0].gripper_range is not None)
+    [found] = until(later, lambda arms: bool(arms) and arms[0].status == "ready")
+    assert (found.unfinished, found.gripper_range) == (True, None)
+    later.calibrate("LEFT", TWO, "start")
+    until(later, lambda arms: step(arms) == "middle")
+    later.calibrate("LEFT", TWO, "cancel")
+    until(later, lambda arms: arms[0].calibration is None and arms[0].unfinished)
+    measure(arm, later, "attempt-three")
+    later.calibrate("LEFT", "attempt-three", "save")
+    until(later, lambda arms: step(arms) == "saved" and not arms[0].unfinished)
     later.close()
+
+
+def test_an_outcome_waits_for_its_page_before_another_attempt(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    rig.calibrate("LEFT", ONE, "save")
+    until(rig, lambda arms: step(arms) == "saved")
+    rig.calibrate("LEFT", TWO, "start")
+    time.sleep(0.05)
+    assert step(rig.arms()) == "saved"
+    rig.calibrate("LEFT", ONE, "cancel")
+    until(rig, lambda arms: arms[0].calibration is None)
+    rig.calibrate("LEFT", TWO, "start")
+    until(rig, lambda arms: step(arms) == "middle")
+
+
+def test_closing_waits_for_an_arm_that_left_while_saving(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    writing = Event()
+
+    def slowly(motor: int, address: int) -> None:
+        if address == 31:
+            bench.arms.pop(LEFT, None)
+            writing.set()
+            time.sleep(0.02)
+
+    arm.before_write = slowly
+    rig.calibrate("LEFT", ONE, "save")
+    assert writing.wait(5)
+    until(rig, lambda arms: arms == [])
+    rig.close()
+    assert [(arm.registers[m][9], arm.registers[m][55]) for m in (1, 6)] == [(999, 1), (999, 1)]
+
+
+def test_a_board_that_cannot_be_known_again_is_not_calibrated(bench: Bench, rig: Rig):
+    bench.add(Board("1-1", "/dev/twin", "0"))
+    rig.start()
+    [twin] = until(rig, lambda arms: bool(arms) and arms[0].status == "ready")
+    assert not twin.can_calibrate
+    rig.calibrate("1-1", ONE, "start")
+    time.sleep(0.05)
+    assert rig.arms()[0].calibration is None
+
+
+def test_saving_is_said_while_it_lasts(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    arm.before_write = lambda motor, address: time.sleep(0.005)
+    rig.calibrate("LEFT", ONE, "save")
+    until(rig, lambda arms: step(arms) == "saving")
+    until(rig, lambda arms: step(arms) == "saved")

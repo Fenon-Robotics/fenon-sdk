@@ -7,9 +7,10 @@ reading by reading, so a joint may pass the encoder's zero.
 
 ``save`` first writes the old values to a file and to a pending record, which stays until the arm holds one
 whole calibration again: a save cut short by a cable, a crash or a second Ctrl-C is found the next time the
-arm is seen. Every write is read back, because its reply can be lost. Before a motor gets its new offset it
-gets a trial one, and its position has to move by exactly that, so a make that uses the register another way
-is caught. If anything differs, every motor gets its old values back.
+arm is seen. Every write is read back, because its reply can be lost, and a motor that reports a fault isn't
+trusted. Before a motor gets its new offset it gets a trial one of each sign, and its position has to move by
+exactly that, so a make that uses the register another way is caught. If anything differs, every motor gets
+its old values back.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ _LOCK = 55
 _OFFSET_SIGN = 1 << 11
 _FURTHEST_OFFSET = _OFFSET_SIGN - 1
 
-Step = Literal["middle", "range", "saved", "unwritten", "restored", "unfinished"]
+Step = Literal["middle", "range", "saving", "saved", "unwritten", "restored", "unfinished"]
 ENDED: tuple[Step, ...] = ("saved", "unwritten", "restored", "unfinished")
 
 
@@ -63,7 +64,7 @@ class CalibrationState:
 
 class CalibrationBus:
     def __init__(self, bus: MotorBus) -> None:
-        self._bus = bus
+        self._bus = bus.strictly()
 
     def _set(self, motor: int, address: int, size: int, value: int) -> None:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
@@ -90,9 +91,10 @@ class CalibrationBus:
         try:
             self._set(joint.id, _LOCK, 1, 0)
             if moves_from is not None:
-                trial = moves_from + WORKSTATION_LIMITS.trial_offset_ticks * (-1 if moves_from > 0 else 1)
+                trial = WORKSTATION_LIMITS.trial_offset_ticks
                 self._move_offset(joint.id, moves_from, trial)
-                self._move_offset(joint.id, trial, joint.homing_offset)
+                self._move_offset(joint.id, trial, -trial)
+                self._move_offset(joint.id, -trial, joint.homing_offset)
             else:
                 self._set_offset(joint.id, joint.homing_offset)
             self._set(joint.id, _MIN_POSITION, 2, joint.range_min)
@@ -104,10 +106,13 @@ class CalibrationBus:
         self._set(motor, _HOMING_OFFSET, 2, -offset | _OFFSET_SIGN if offset < 0 else offset)
 
     def _move_offset(self, motor: int, now: int, then: int) -> None:
-        reported = self._bus.position(motor)
-        self._set_offset(motor, then)
-        if abs(_turned(reported + now - then, self._bus.position(motor))) > WORKSTATION_LIMITS.nudge_ticks:
-            raise MotorSilentError(f"Motor {motor} doesn't use its offset as expected.")
+        for _ in range(WORKSTATION_LIMITS.offset_attempts):
+            expected = self._bus.position(motor) + now - then
+            self._set_offset(motor, then)
+            if abs(_turned(expected, self._bus.position(motor))) <= WORKSTATION_LIMITS.nudge_ticks:
+                return
+            self._set_offset(motor, now)
+        raise MotorSilentError(f"Motor {motor} doesn't use its offset as expected.")
 
     def position(self, motor: int) -> int:
         return self._bus.position(motor)
@@ -223,7 +228,6 @@ class Calibration:
             if not self._holds(after):
                 raise MotorSilentError("The motors kept other values.")
             _write_private(self._folder / f"{self._name}.json", after)
-            self._pending.unlink(missing_ok=True)
         except (MotorSilentError, OSError):
             is_back = self._put_back()
             if is_back and not was_pending:
@@ -231,6 +235,8 @@ class Calibration:
                     self._pending.unlink(missing_ok=True)
             self._step = "restored" if is_back and not was_pending else "unfinished"
             return
+        with suppress(OSError):
+            self._pending.unlink(missing_ok=True)
         self._step = "saved"
 
     def _holds(self, joints: dict[str, JointCalibration]) -> bool:

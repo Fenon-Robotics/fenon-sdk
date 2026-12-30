@@ -70,6 +70,8 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "gripper_range": [2020, 3520],
                     "moved": True,
                     "calibration": None,
+                    "can_calibrate": False,
+                    "unfinished": False,
                 },
                 {
                     "id": "B2",
@@ -81,6 +83,8 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "gripper_range": None,
                     "moved": False,
                     "calibration": None,
+                    "can_calibrate": False,
+                    "unfinished": False,
                 },
             ],
         }
@@ -219,6 +223,8 @@ def test_leaving_cancels_only_that_pages_attempts(tmp_path: Path):
             await ask(other, "attempt-other", "start")
             async with console(port) as page:
                 await ask(page, "attempt-mine", "start")
+                await ask(page, "attempt-other", "start")
+                await ask(page, "attempt-other", "save")
             await asyncio.sleep(0.1)
             assert rig.asked == [
                 ("A1", "attempt-other", "start"),

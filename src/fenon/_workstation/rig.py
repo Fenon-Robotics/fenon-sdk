@@ -9,8 +9,9 @@ whatever is behind it.
 A calibration runs on the arm's own thread, so nothing else talks to its motors meanwhile. Each has the ID
 its page chose, and only that ID can steer or cancel it. Cancelling takes effect at once, before anything
 still queued, until saving has begun; then the save runs to its end, and ``close`` waits for it. How it ended
-is kept apart from the readings, so it's there even if the arm has gone, until its page is done with it. A
-save that an earlier run never finished is shown the same way.
+is kept apart from the readings, so it's there even if the arm has gone, until its page is done with it, and
+no other attempt starts before that. An arm whose save never finished, in this run or an earlier one, is
+``unfinished`` until it's calibrated again, whoever has seen it.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, MotorBus, 
 from .ports import Board, BoardBusyError, BoardForbiddenError, Boards
 
 CalibrationAction = Literal["start", "set_middle", "save", "cancel"]
-EARLIER_ATTEMPT = "earlier-run"
 ArmStatus = Literal["looking", "ready", "silent", "busy", "forbidden", "unsupported"]
 
 
@@ -45,6 +45,8 @@ class ArmReading:
     moved: bool = False
     motor_models: tuple[int, ...] = ()
     calibration: CalibrationState | None = None
+    can_calibrate: bool = False
+    unfinished: bool = False
 
 
 @dataclass
@@ -73,6 +75,8 @@ class Rig:
         self._monotonic = monotonic
         self._readers: dict[str, _Reader] = {}
         self._ended: dict[str, CalibrationState] = {}
+        self._unfinished: set[str] = set()
+        self._leaving: list[_Reader] = []
         self._lock = Lock()
         self._stop = Event()
         self._search: Thread | None = None
@@ -86,7 +90,7 @@ class Rig:
         if self._search is not None:
             self._search.join(WORKSTATION_LIMITS.stop_timeout_s)
         with self._lock:
-            readers = list(self._readers.values())
+            readers = [*self._readers.values(), *self._leaving]
             self._readers.clear()
         for reader in readers:
             reader.stop.set()
@@ -99,20 +103,27 @@ class Rig:
     def arms(self) -> list[ArmReading]:
         with self._lock:
             readings = {reader.board.id: reader.reading for reader in self._readers.values()}
-            for arm, ended in self._ended.items():
-                readings[arm] = replace(readings.get(arm) or ArmReading(arm, "", "silent"), calibration=ended)
+            for arm in self._unfinished | set(self._ended):
+                reading = readings.get(arm) or ArmReading(arm, "", "silent")
+                readings[arm] = replace(
+                    reading,
+                    unfinished=arm in self._unfinished,
+                    calibration=self._ended.get(arm, reading.calibration),
+                )
             return sorted(readings.values(), key=lambda arm: arm.id)
 
     def calibrate(self, arm: str, attempt: str, action: CalibrationAction) -> None:
         with self._lock:
             ended = self._ended.get(arm)
-            if ended is not None and (action == "start" or (action == "cancel" and ended.attempt == attempt)):
-                del self._ended[arm]
+            if ended is not None:
+                if action == "cancel" and ended.attempt == attempt:
+                    del self._ended[arm]
+                return
             reader = next((reader for reader in self._readers.values() if reader.board.id == arm), None)
             if reader is None:
                 return
             if action == "start":
-                if reader.attempt is None and reader.reading.status == "ready":
+                if reader.attempt is None and reader.reading.can_calibrate:
                     reader.attempt = _Attempt(attempt)
             elif reader.attempt is not None and reader.attempt.id == attempt:
                 if action == "cancel":
@@ -130,7 +141,8 @@ class Rig:
             for device, reader in list(self._readers.items()):
                 if present.get(device) != reader.board:
                     reader.stop.set()
-                    del self._readers[device]
+                    self._leaving.append(self._readers.pop(device))
+            self._leaving = [reader for reader in self._leaving if reader.thread and reader.thread.is_alive()]
             for device, board in present.items():
                 if device not in self._readers:
                     reader = _Reader(board, ArmReading(board.id, device, "looking"))
@@ -183,9 +195,8 @@ class Rig:
         if set(models) != {SO101_MODEL_NUMBER}:
             self._report(reader, replace(ready, status="unsupported", motor_models=models))
             return
+        ready = replace(ready, can_calibrate=reader.board.is_known_again)
         ready = replace(ready, gripper_range=self._gripper_range(reader, bus))
-        if is_unfinished(self._calibrations, reader.board.id):
-            self._end(reader, CalibrationState(EARLIER_ATTEMPT, "unfinished", {}))
         history: deque[tuple[float, dict[str, int]]] = deque()
         while not reader.stop.is_set():
             if reader.attempt is not None:
@@ -200,25 +211,29 @@ class Rig:
             self._report(reader, replace(ready, joints=joints, moved=_moved([seen for _, seen in history])))
             reader.stop.wait(WORKSTATION_LIMITS.read_period_s)
 
-    def _end(self, reader: _Reader, state: CalibrationState) -> None:
-        with self._lock:
-            self._ended[reader.board.id] = state
-
     def _gripper_range(self, reader: _Reader, bus: MotorBus) -> tuple[int, int] | None:
-        if is_unfinished(self._calibrations, reader.board.id):
-            return None
-        return bus.measured_range(SO101_JOINTS["gripper"])
+        serial = reader.board.serial
+        unfinished = serial is not None and is_unfinished(self._calibrations, serial)
+        with self._lock:
+            if unfinished:
+                self._unfinished.add(reader.board.id)
+            else:
+                self._unfinished.discard(reader.board.id)
+        return None if unfinished else bus.measured_range(SO101_JOINTS["gripper"])
 
     def _calibrate(self, reader: _Reader, bus: MotorBus, ready: ArmReading, attempt: _Attempt) -> None:
-        def may_start() -> bool:
-            with self._lock:
-                if attempt.cancelled.is_set() or reader.stop.is_set():
-                    return False
-                attempt.saving.set()
-                return True
-
         try:
             calibration = Calibration(bus, arm=reader.board.id, attempt=attempt.id, folder=self._calibrations)
+
+            def may_start() -> bool:
+                with self._lock:
+                    if attempt.cancelled.is_set() or reader.stop.is_set():
+                        return False
+                    attempt.saving.set()
+                    saving = replace(calibration.state, step="saving")
+                    reader.reading = replace(reader.reading, calibration=saving)
+                    return True
+
             while not reader.stop.is_set() and not attempt.cancelled.is_set():
                 action = _next(attempt.actions)
                 if action == "set_middle":
@@ -226,8 +241,11 @@ class Rig:
                 elif action == "save":
                     calibration.save(may_start=may_start)
                 if calibration.state.step in ENDED:
-                    if calibration.state.step == "unfinished" or not attempt.cancelled.is_set():
-                        self._end(reader, calibration.state)
+                    with self._lock:
+                        if calibration.state.step == "unfinished":
+                            self._unfinished.add(reader.board.id)
+                        if not attempt.cancelled.is_set():
+                            self._ended[reader.board.id] = calibration.state
                     return
                 joints = calibration.follow()
                 now = replace(ready, joints=joints, gripper_range=None, calibration=calibration.state)

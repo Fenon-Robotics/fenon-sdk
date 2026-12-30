@@ -35,6 +35,8 @@ class PretendArm:
         self.offset_works = True
         self.before_write: Callable[[int, int], None] | None = None
         self.lose_replies = 0
+        self.fault = 0
+        self.broken_sign: int | None = None
         self.written: list[tuple[int, int, int]] = []
         self.silent: set[int] = set()
         self.unplugged = False
@@ -54,6 +56,8 @@ class PretendArm:
     def _reported(self, motor: int) -> int:
         stored = self.registers[motor][31]
         offset = -(stored & 0x7FF) if stored & 0x800 else stored
+        if self.broken_sign is not None and offset * self.broken_sign > 0:
+            offset = -offset
         return (self._position(motor) - (offset if self.offset_works else -offset)) % TICKS_PER_TURN
 
     def _position(self, motor: int) -> int:
@@ -77,7 +81,7 @@ class PretendArm:
                 [size] = values
                 value = self.model if address == 3 else self._reported(motor) if address == 56 else None
                 stored = self.registers[motor][address] if value is None else value
-                answer = bytes((motor, size + 2, 0)) + stored.to_bytes(size, "little")
+                answer = bytes((motor, size + 2, self.fault)) + stored.to_bytes(size, "little")
             else:
                 if self.before_write is not None:
                     self.before_write(motor, address)
@@ -89,7 +93,7 @@ class PretendArm:
                 if self.lose_replies:
                     self.lose_replies -= 1
                     return len(data)
-                answer = bytes((motor, 2, 0))
+                answer = bytes((motor, 2, self.fault))
             self._reply = b"\xff\xff" + answer + bytes((checksum(answer),))
         return len(data)
 
@@ -115,7 +119,7 @@ class PretendArm:
 
 class PretendBoards:
     def __init__(self) -> None:
-        self.boards = [Board("PRETEND-1", "pretend-1"), Board("PRETEND-2", "pretend-2")]
+        self.boards = [Board(f"PRETEND-{n}", f"pretend-{n}", f"PRETEND-{n}") for n in (1, 2)]
 
     def present(self) -> list[Board]:
         return self.boards
