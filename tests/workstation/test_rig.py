@@ -316,7 +316,7 @@ def test_closing_waits_for_an_arm_that_left_while_saving(bench: Bench, rig: Rig)
     arm.before_write = slowly
     rig.calibrate("LEFT", ONE, "save")
     assert writing.wait(5)
-    until(rig, lambda arms: arms == [])
+    until(rig, lambda arms: arms[0].status == "silent" and step(arms) == "saving")
     rig.close()
     assert [(arm.registers[m][9], arm.registers[m][55]) for m in (1, 6)] == [(999, 1), (999, 1)]
 
@@ -339,3 +339,52 @@ def test_saving_is_said_while_it_lasts(bench: Bench, rig: Rig):
     rig.calibrate("LEFT", ONE, "save")
     until(rig, lambda arms: step(arms) == "saving")
     until(rig, lambda arms: step(arms) == "saved")
+
+
+def test_cancelling_before_the_arm_is_reached_leaves_its_motors_alone(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    until(rig, lambda arms: bool(arms) and arms[0].can_calibrate)
+    for n in range(50):
+        rig.calibrate("LEFT", f"attempt-{n}", "start")
+        rig.calibrate("LEFT", f"attempt-{n}", "cancel")
+        time.sleep(0.004)
+    assert arm.written == []
+
+
+def test_an_arm_pulled_while_saving_can_be_calibrated_when_it_is_back(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    writing = Event()
+
+    def slowly(motor: int, address: int) -> None:
+        if address == 31:
+            bench.arms.pop(LEFT, None)
+            writing.set()
+            time.sleep(0.02)
+
+    arm.before_write = slowly
+    rig.calibrate("LEFT", ONE, "save")
+    assert writing.wait(5)
+    until(rig, lambda arms: arms[0].status == "silent")
+    rig.calibrate("LEFT", ONE, "cancel")
+    time.sleep(0.6)
+    arm.before_write = None
+    bench.arms[LEFT] = arm
+    until(rig, lambda arms: bool(arms) and arms[0].can_calibrate)
+    rig.calibrate("LEFT", TWO, "start")
+    until(rig, lambda arms: step(arms) == "middle")
+
+
+def test_a_pending_save_shows_on_a_silent_arm_and_follows_its_serial(bench: Bench, rig: Rig, tmp_path: Path):
+    (tmp_path / "pending").mkdir()
+    (tmp_path / "pending" / "LEFT.json").write_text("{}")
+    arm = bench.add(LEFT)
+    arm.silent = {3}
+    rig.start()
+    [silent] = until(rig, lambda arms: bool(arms) and arms[0].status == "silent")
+    assert silent.unfinished
+    bench.arms = {Board("1-1", "/dev/left-again", "LEFT"): arm}
+    [moved] = until(rig, lambda arms: [reading.id for reading in arms] == ["1-1"])
+    assert moved.unfinished

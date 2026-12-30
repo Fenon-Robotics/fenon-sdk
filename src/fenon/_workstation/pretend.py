@@ -36,6 +36,7 @@ class PretendArm:
         self.before_write: Callable[[int, int], None] | None = None
         self.lose_replies = 0
         self.fault = 0
+        self.write_fault = 0
         self.broken_sign: int | None = None
         self.written: list[tuple[int, int, int]] = []
         self.silent: set[int] = set()
@@ -93,7 +94,7 @@ class PretendArm:
                 if self.lose_replies:
                     self.lose_replies -= 1
                     return len(data)
-                answer = bytes((motor, 2, self.fault))
+                answer = bytes((motor, 2, self.fault or self.write_fault))
             self._reply = b"\xff\xff" + answer + bytes((checksum(answer),))
         return len(data)
 

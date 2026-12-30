@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Literal
 
 from .config import WORKSTATION_LIMITS
-from .motors import SO101_JOINTS, TICKS_PER_TURN, MotorBus, MotorSilentError, packet
+from .motors import SO101_JOINTS, TICKS_PER_TURN, MotorBus, MotorSilentError, packet, reply_data
 
 FULL_TURN_JOINT = "wrist_roll"
 _MIDDLE = TICKS_PER_TURN // 2 - 1
@@ -68,7 +68,9 @@ class CalibrationBus:
 
     def _set(self, motor: int, address: int, size: int, value: int) -> None:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
-            self._bus.exchange(packet(motor, _WRITE, address, value.to_bytes(size, "little")), 6)
+            reply = self._bus.exchange(packet(motor, _WRITE, address, value.to_bytes(size, "little")), 6)
+            if reply_data(reply, motor, 0) is not None and reply_data(reply, motor, 0, sound=True) is None:
+                raise MotorSilentError(f"Motor {motor} reported a fault.")
             if self._bus.number(motor, address, size) == value:
                 return
         raise MotorSilentError(f"Motor {motor} didn't keep {value} at {address}.")
@@ -161,6 +163,8 @@ class Calibration:
         self._at: dict[str, int] = {}
         self._ranges: dict[str, tuple[int, int]] = {}
         self._step: Step = "middle"
+
+    def release(self) -> None:
         for motor in SO101_JOINTS.values():
             self._bus.release(motor)
 

@@ -25,7 +25,9 @@ def arm() -> PretendArm:
 
 
 def begin(arm: PretendArm, folder: Path) -> Calibration:
-    return Calibration(MotorBus(arm), arm="5CE/51", attempt="attempt-1", folder=folder)
+    calibration = Calibration(MotorBus(arm), arm="5CE/51", attempt="attempt-1", folder=folder)
+    calibration.release()
+    return calibration
 
 
 def turn(arm: PretendArm, calibration: Calibration, motor: int, *stops: int) -> None:
@@ -185,6 +187,15 @@ def test_a_motor_reporting_a_fault_is_never_called_saved(arm: PretendArm, tmp_pa
     arm.fault = 0x20
     calibration.save()
     assert calibration.state.step == "unfinished"
+
+
+def test_a_fault_in_a_write_reply_is_never_called_saved(arm: PretendArm, tmp_path: Path):
+    calibration = measured(arm, tmp_path)
+    arm.write_fault = 0x20
+    before = stored(arm)
+    calibration.save()
+    assert calibration.state.step == "restored"
+    assert stored(arm) == before
 
 
 def test_a_nudge_while_saving_is_tried_again(arm: PretendArm, tmp_path: Path):
