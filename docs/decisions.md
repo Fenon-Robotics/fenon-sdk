@@ -22,6 +22,9 @@ One reader serves Feetech STS3215 and Hiwonder HX-30HM motors. Hiwonder's LeRobo
 (`Hiwonder-official/hiwonder-SoArm-101`, `motors/hiwonder/tables.py`) uses Feetech's register table, sign encoding,
 protocol and model number (777) for the HX-30HM. The two makes therefore can't be told apart, and needn't be.
 
+Both makes' motor boards use the same USB chip (`1a86:55d3`, WCH CH343), so only that chip is opened by itself;
+`--port` names any other board. Before opening, `/proc` (Linux) or `lsof` (macOS) says whether a program has it.
+
 Why: LeRobot 0.7.1 brings PyTorch, about 3.1 GB on Linux and 225 MB on a Mac, against 46 MB and 28 MB for this
 package. Installing one command should take seconds. A WebSocket carries an origin the browser sets, so one exact
 comparison keeps every other site out, without CORS.
@@ -30,6 +33,7 @@ Rejected: depending on LeRobot; the browser's own serial access, which works onl
 sending joints through Fenon's servers, which would tie arm control to the internet; asking motors one shared question
 (SYNC READ), until it is tried on both makes.
 
-Risks: neither make has been tried on real hardware with this reader. A program that opens a board without locking it
-is noticed only through `lsof`, before opening. Opening any serial port may restart what is behind it, so only boards
-with WCH's USB vendor ID are opened unless the person names one with `--port`.
+Risks: neither make has been tried on real hardware with this reader. Hiwonder's fork assumes 777 instead of asking
+the motor, and its leader arms use another motor (HX-10HM), so a real Hiwonder arm may report another number; the
+terminal prints what an unsupported arm reported. Opening a serial port may restart what is behind it, and the CH343 is
+sold on a few other boards too. A program run by another user can't be seen before opening.

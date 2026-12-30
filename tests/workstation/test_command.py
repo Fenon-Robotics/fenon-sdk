@@ -39,10 +39,10 @@ def started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Started:
     return run
 
 
-def signed_in(tmp_path: Path, console: str = CONSOLE) -> None:
-    save_credentials(
-        tmp_path / "credentials", DeviceCredentials("secret", console, "https://api.fenon.ai/v1", PROJECT)
-    )
+def signed_in(tmp_path: Path, console: str = CONSOLE) -> DeviceCredentials:
+    credentials = DeviceCredentials("secret", console, "https://api.fenon.ai/v1", PROJECT)
+    save_credentials(tmp_path / "credentials", credentials)
+    return credentials
 
 
 def account(_: str) -> SimpleNamespace:
@@ -163,13 +163,18 @@ def test_the_console_follows_a_running_workstation(tmp_path: Path):
         rig.close()
 
 
-def test_a_second_workstation_says_one_is_running(tmp_path: Path):
+def test_a_second_workstation_says_one_is_running_and_touches_no_arm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen()
+        searches: list[None] = []
+        boards = PretendBoards()
+        monkeypatch.setattr(boards, "present", lambda: searches.append(None) or [])
         with pytest.raises(FenonError, match="already running"):
             run_workstation(
-                PretendBoards(),
+                boards,
                 places=tmp_path / "workstation.json",
                 computer="bench",
                 project=PROJECT,
@@ -177,6 +182,7 @@ def test_a_second_workstation_says_one_is_running(tmp_path: Path):
                 say=lambda line: None,
                 port=taken.getsockname()[1],
             )
+        assert searches == []
 
 
 @pytest.mark.parametrize(

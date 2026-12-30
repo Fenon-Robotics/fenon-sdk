@@ -14,7 +14,10 @@ from .places import Places
 from .ports import Boards
 from .rig import ArmReading, Rig
 
-_NO_ARMS = "No arms found yet. Check the USB cable and the arm's power."
+_NO_ARMS = (
+    "No arms found yet. Check the USB cable and the arm's power. "
+    "If its board isn't recognised, name its USB port with --port."
+)
 
 
 def describe(arm: ArmReading) -> str:
@@ -34,7 +37,8 @@ def describe(arm: ArmReading) -> str:
                 "`sudo usermod -aG dialout $USER`, then sign out and in."
             )
         case "unsupported":
-            return f"{name}: this arm isn't supported."
+            models = ", ".join(str(model) for model in arm.motor_models)
+            return f"{name}: this arm isn't supported (motor models {models})."
 
 
 def run_workstation(
@@ -52,6 +56,7 @@ def run_workstation(
 
     async def run() -> None:
         async with link.open(port):
+            rig.start()
             say("Ready for the Console. Keep this window open while you use the arms. Press Ctrl-C to stop.")
             said: set[str] | None = None
             while True:
@@ -61,7 +66,6 @@ def run_workstation(
                     say(line)
                 said = lines
 
-    rig.start()
     try:
         asyncio.run(run())
     except OSError as error:

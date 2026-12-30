@@ -140,6 +140,7 @@ def test_other_motors_are_unsupported(bench: Bench, rig: Rig):
     rig.start()
     [arm] = until(rig, lambda arms: bool(arms) and arms[0].status == "unsupported")
     assert arm.joints is None
+    assert arm.motor_models == (1284,) * 6
 
 
 def test_closing_lets_go_of_every_board(bench: Bench, rig: Rig):

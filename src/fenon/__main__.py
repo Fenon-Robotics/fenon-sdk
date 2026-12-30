@@ -70,7 +70,7 @@ def _discard_unstored(console: ConsoleSession, path: Path, token: str, *, save_s
         console.revoke(token)
 
 
-def _login(args: argparse.Namespace) -> None:
+def _login(args: argparse.Namespace) -> DeviceCredentials:
     settings = Settings()
     api_base = private_url(settings.base_url)
     console = ConsoleSession(settings.console_url)
@@ -99,6 +99,7 @@ def _login(args: argparse.Namespace) -> None:
         _discard_unstored(console, path, token, save_started=save_started)
         raise
     print(f"Signed in as {_terminal_text(email)}. Default project: {project}.")
+    return current
 
 
 def _logout() -> None:
@@ -146,10 +147,7 @@ def _workstation_sign_in(args: argparse.Namespace) -> tuple[DeviceCredentials, s
         else:
             print(f"Signed in as {_terminal_text(email)}.", flush=True)
             return credentials, project
-    _login(args)
-    credentials = read_credentials(credential_path())
-    if credentials is None:
-        raise AuthError("Sign in first with `fenon login`.", code="missing_credentials")
+    credentials = _login(args)
     return credentials, credentials.project
 
 

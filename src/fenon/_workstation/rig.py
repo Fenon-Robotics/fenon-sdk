@@ -31,6 +31,7 @@ class ArmReading:
     used_by: str | None = None
     joints: dict[str, int] | None = None
     moved: bool = False
+    motor_models: tuple[int, ...] = ()
 
 
 @dataclass
@@ -92,9 +93,12 @@ class Rig:
                     reader.thread.start()
 
     def _read_loop(self, reader: _Reader) -> None:
-        while not reader.stop.is_set():
-            self._read_board(reader)
-            reader.stop.wait(WORKSTATION_LIMITS.search_period_s)
+        try:
+            while not reader.stop.is_set():
+                self._read_board(reader)
+                reader.stop.wait(WORKSTATION_LIMITS.search_period_s)
+        finally:
+            self._report(reader, ArmReading(reader.board.id, reader.board.device, "silent"))
 
     def _report(self, reader: _Reader, reading: ArmReading) -> None:
         with self._lock:
@@ -127,8 +131,9 @@ class Rig:
 
     def _read_arm(self, reader: _Reader, bus: MotorBus) -> None:
         ready = ArmReading(reader.board.id, reader.board.device, "ready")
-        if {bus.model_number(motor) for motor in SO101_JOINTS.values()} != {SO101_MODEL_NUMBER}:
-            self._report(reader, replace(ready, status="unsupported"))
+        models = tuple(bus.model_number(motor) for motor in SO101_JOINTS.values())
+        if set(models) != {SO101_MODEL_NUMBER}:
+            self._report(reader, replace(ready, status="unsupported", motor_models=models))
             return
         history: deque[tuple[float, dict[str, int]]] = deque()
         while not reader.stop.is_set():

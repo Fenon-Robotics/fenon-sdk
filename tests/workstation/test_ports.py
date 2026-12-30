@@ -2,8 +2,9 @@
 
 import errno
 import os
-import shutil
 import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,16 +16,21 @@ from fenon._workstation.ports import Board, BoardBusyError, BoardForbiddenError,
 
 
 def usb(
-    device: str, *, vid: int | None = 0x1A86, serial_number: str | None = None, location: str | None = None
+    device: str,
+    *,
+    chip: tuple[int, int] | tuple[None, None] = (0x1A86, 0x55D3),
+    serial_number: str | None = None,
+    location: str | None = None,
 ):
-    return SimpleNamespace(device=device, vid=vid, serial_number=serial_number, location=location)
+    vid, pid = chip
+    return SimpleNamespace(device=device, vid=vid, pid=pid, serial_number=serial_number, location=location)
 
 
 def test_only_known_boards_are_used_unless_one_is_named(monkeypatch: pytest.MonkeyPatch):
     found = [
         usb("/dev/arm", serial_number="A1"),
-        usb("/dev/other", vid=0x2341),
-        usb("/dev/bluetooth", vid=None),
+        usb("/dev/other", chip=(0x1A86, 0x7523)),
+        usb("/dev/bluetooth", chip=(None, None)),
     ]
     monkeypatch.setattr(list_ports, "comports", lambda: found)
     assert UsbBoards().present() == [Board("A1", "/dev/arm")]
@@ -37,7 +43,21 @@ def test_boards_sharing_a_serial_number_are_told_apart_by_socket(monkeypatch: py
         usb("/dev/b", serial_number="0", location="1-2"),
     ]
     monkeypatch.setattr(list_ports, "comports", lambda: found)
-    assert [board.id for board in UsbBoards().present()] == ["1-1", "1-2"]
+    boards = UsbBoards()
+    assert [board.id for board in boards.present()] == ["1-1", "1-2"]
+    del found[0]
+    assert [board.id for board in boards.present()] == ["1-2"]
+
+
+def test_a_search_cut_short_by_an_unplug_keeps_the_boards(monkeypatch: pytest.MonkeyPatch):
+    def cut_short():
+        raise TypeError("int() argument must be a string, not 'NoneType'")
+
+    boards = UsbBoards()
+    monkeypatch.setattr(list_ports, "comports", lambda: [usb("/dev/arm", serial_number="A1")])
+    found = boards.present()
+    monkeypatch.setattr(list_ports, "comports", cut_short)
+    assert boards.present() == found == [Board("A1", "/dev/arm")]
 
 
 @pytest.mark.parametrize(
@@ -56,9 +76,47 @@ def test_a_refused_board_says_why(monkeypatch: pytest.MonkeyPatch, number: int, 
 
 def test_a_board_another_program_uses_is_never_opened(monkeypatch: pytest.MonkeyPatch):
     listing = f"p{os.getpid()}\ncfenon\np42\ncpython3.12\n"
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/lsof")
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(subprocess, "run", lambda *_, **__: SimpleNamespace(stdout=listing))
     monkeypatch.setattr(serial, "Serial", lambda *_, **__: pytest.fail("opened a board in use"))
     with pytest.raises(BoardBusyError) as refused:
         UsbBoards().open(Board("A1", "/dev/arm"))
     assert refused.value.program == "python3.12"
+
+
+def test_a_board_is_left_alone_when_its_user_is_unknown(monkeypatch: pytest.MonkeyPatch):
+    def too_slow(*_: object, **__: object):
+        raise subprocess.TimeoutExpired("lsof", 3)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", too_slow)
+    monkeypatch.setattr(serial, "Serial", lambda *_, **__: pytest.fail("opened a board of unknown use"))
+    with pytest.raises(OSError, match="another program"):
+        UsbBoards().open(Board("A1", "/dev/arm"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows needs rights to make symlinks")
+def test_linux_names_the_program_from_proc(tmp_path: Path):
+    device = tmp_path / "ttyACM0"
+    device.touch()
+    for process, name, opened in ((os.getpid(), "fenon", device), (42, "python3.12", device)):
+        files = tmp_path / "proc" / str(process) / "fd"
+        files.mkdir(parents=True)
+        (files / "3").symlink_to(opened)
+        (files.parent / "comm").write_text(f"{name}\n")
+    program = ports._program_in_proc
+    assert program(str(device), str(tmp_path / "proc")) == "python3.12"
+    assert program(str(tmp_path / "ttyACM1"), str(tmp_path / "proc")) is None
+
+
+def test_an_unplugged_board_fails_as_an_os_error(monkeypatch: pytest.MonkeyPatch):
+    termios = pytest.importorskip("termios")
+
+    def unplugged():
+        raise termios.error(6, "Device not configured")
+
+    port = SimpleNamespace(reset_input_buffer=unplugged)
+    monkeypatch.setattr(ports, "_program_using", lambda device: None)
+    monkeypatch.setattr(serial, "Serial", lambda *_, **__: port)
+    with pytest.raises(OSError, match="not configured"):
+        UsbBoards().open(Board("A1", "/dev/arm")).reset_input_buffer()

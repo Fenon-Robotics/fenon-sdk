@@ -10,7 +10,7 @@ class WorkstationLimits:
     baud_rate: int = 1_000_000
     reply_timeout_s: float = 0.02
     read_attempts: int = 3
-    board_vendor_ids: frozenset[int] = frozenset({0x1A86})
+    board_usb_ids: frozenset[tuple[int, int]] = frozenset({(0x1A86, 0x55D3)})
     search_period_s: float = 1.0
     read_period_s: float = 0.05
     stop_timeout_s: float = 2.0
