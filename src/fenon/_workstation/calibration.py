@@ -66,8 +66,12 @@ class CalibrationBus:
     def __init__(self, bus: MotorBus) -> None:
         self._bus = bus.strictly()
 
-    def _set(self, motor: int, address: int, size: int, value: int) -> None:
+    def _set(
+        self, motor: int, address: int, size: int, value: int, may_write: Callable[[], bool] = lambda: True
+    ) -> None:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
+            if not may_write():
+                return
             reply = self._bus.exchange(packet(motor, _WRITE, address, value.to_bytes(size, "little")), 6)
             if reply_data(reply, motor, 0) is not None and reply_data(reply, motor, 0, sound=True) is None:
                 raise MotorSilentError(f"Motor {motor} reported a fault.")
@@ -75,8 +79,8 @@ class CalibrationBus:
                 return
         raise MotorSilentError(f"Motor {motor} didn't keep {value} at {address}.")
 
-    def release(self, motor: int) -> None:
-        self._set(motor, _TORQUE, 1, 0)
+    def release(self, motor: int, may_write: Callable[[], bool] = lambda: True) -> None:
+        self._set(motor, _TORQUE, 1, 0, may_write)
 
     def read(self, motor: int) -> JointCalibration:
         offset = self._bus.number(motor, _HOMING_OFFSET)
@@ -138,16 +142,16 @@ def _write_private(path: Path, joints: dict[str, JointCalibration]) -> None:
     os.replace(part, path)
 
 
-def _file_name(arm: str) -> str:
+def file_name(arm: str) -> str:
     return "".join(letter if letter.isalnum() else "_" for letter in arm)
 
 
-def _pending(folder: Path, arm: str) -> Path:
-    return folder / "pending" / f"{_file_name(arm)}.json"
-
-
-def is_unfinished(folder: Path, arm: str) -> bool:
-    return _pending(folder, arm).exists()
+def unfinished_arms(folder: Path) -> set[str]:
+    pending = folder / "pending"
+    try:
+        return {name.removesuffix(".json") for name in os.listdir(pending) if name.endswith(".json")}
+    except FileNotFoundError:
+        return set()
 
 
 class Calibration:
@@ -155,8 +159,8 @@ class Calibration:
         self._bus = CalibrationBus(bus)
         self._attempt = attempt
         self._folder = folder
-        self._name = _file_name(arm)
-        self._pending = _pending(folder, arm)
+        self._name = file_name(arm)
+        self._pending = folder / "pending" / f"{self._name}.json"
         self._before = {name: self._bus.read(motor) for name, motor in SO101_JOINTS.items()}
         self._offsets = {name: joint.homing_offset for name, joint in self._before.items()}
         self._encoders: dict[str, int] = {}
@@ -164,9 +168,9 @@ class Calibration:
         self._ranges: dict[str, tuple[int, int]] = {}
         self._step: Step = "middle"
 
-    def release(self) -> None:
+    def release(self, may_write: Callable[[], bool] = lambda: True) -> None:
         for motor in SO101_JOINTS.values():
-            self._bus.release(motor)
+            self._bus.release(motor, may_write)
 
     @property
     def state(self) -> CalibrationState:
@@ -213,8 +217,9 @@ class Calibration:
             for name, motor in SO101_JOINTS.items()
         }
         previous = self._folder / "previous" / f"{self._name}-{time.time_ns()}.json"
-        was_pending = self._pending.exists()
+        was_pending = True
         try:
+            was_pending = self._name in unfinished_arms(self._folder)
             _write_private(previous, self._before)
             if not was_pending:
                 _write_private(self._pending, self._before)
@@ -223,7 +228,8 @@ class Calibration:
             return
         if not may_start():
             if not was_pending:
-                self._pending.unlink(missing_ok=True)
+                with suppress(OSError):
+                    self._pending.unlink(missing_ok=True)
             self._step = "unwritten"
             return
         try:

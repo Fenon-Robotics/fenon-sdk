@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from fenon._workstation.calibration import Calibration, is_unfinished
+from fenon._workstation.calibration import Calibration, unfinished_arms
 from fenon._workstation.motors import SO101_JOINTS, MotorBus
 from fenon._workstation.pretend import PretendArm
 
@@ -69,7 +69,7 @@ def test_saving_writes_what_lerobot_would(arm: PretendArm, tmp_path: Path):
         }
         assert stored(arm)[motor] == (low, high, 0x800 | -offset if offset < 0 else offset, 1)
         assert MotorBus(arm).position(motor) == 2047
-    assert not is_unfinished(tmp_path, "5CE/51")
+    assert unfinished_arms(tmp_path) == set()
 
 
 def test_before_saving_the_motors_are_only_switched_off(arm: PretendArm, tmp_path: Path):
@@ -162,7 +162,7 @@ def test_an_offset_used_the_other_way_is_caught_however_small(arm: PretendArm, t
     assert calibration.state.step == "restored"
     assert stored(arm) == before
     assert not (tmp_path / "5CE_51.json").exists()
-    assert not is_unfinished(tmp_path, "5CE/51")
+    assert unfinished_arms(tmp_path) == set()
 
 
 @pytest.mark.parametrize(("sign", "middle"), [(-1, 2007), (1, 2087)])
@@ -246,7 +246,7 @@ def test_an_arm_lost_while_saving_is_unfinished_until_it_is_whole_again(
     arm.before_write = lose
     calibration.save()
     assert calibration.state.step == "unfinished"
-    assert is_unfinished(tmp_path, "5CE/51")
+    assert unfinished_arms(tmp_path) == {"5CE_51"}
     kept = (tmp_path / "pending" / "5CE_51.json").read_text()
 
     arm.before_write, arm.silent, arm.offset_works = None, set(), False
@@ -259,7 +259,7 @@ def test_an_arm_lost_while_saving_is_unfinished_until_it_is_whole_again(
     last = measured(arm, tmp_path)
     last.save()
     assert last.state.step == "saved"
-    assert not is_unfinished(tmp_path, "5CE/51")
+    assert unfinished_arms(tmp_path) == set()
     assert json.dumps(stored(arm)) != original
 
 
@@ -278,7 +278,7 @@ def test_a_save_that_may_not_start_stores_nothing(arm: PretendArm, tmp_path: Pat
     calibration.save(may_start=lambda: False)
     assert calibration.state.step == "unwritten"
     assert stored(arm) == before
-    assert not is_unfinished(tmp_path, "5CE/51")
+    assert unfinished_arms(tmp_path) == set()
 
 
 def test_saving_needs_the_middle_pose_first(arm: PretendArm, tmp_path: Path):

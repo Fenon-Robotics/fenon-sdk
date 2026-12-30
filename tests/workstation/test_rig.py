@@ -388,3 +388,93 @@ def test_a_pending_save_shows_on_a_silent_arm_and_follows_its_serial(bench: Benc
     bench.arms = {Board("1-1", "/dev/left-again", "LEFT"): arm}
     [moved] = until(rig, lambda arms: [reading.id for reading in arms] == ["1-1"])
     assert moved.unfinished
+
+
+@pytest.mark.parametrize("stopped_at", range(1, 7))
+def test_cancelling_while_the_motors_go_off_stops_at_the_one_in_hand(bench: Bench, rig: Rig, stopped_at: int):
+    arm = bench.add(LEFT)
+    rig.start()
+    until(rig, lambda arms: bool(arms) and arms[0].can_calibrate)
+
+    def cancel(motor: int, address: int) -> None:
+        if motor == stopped_at:
+            rig.calibrate("LEFT", ONE, "cancel")
+
+    arm.before_write = cancel
+    rig.calibrate("LEFT", ONE, "start")
+    until(rig, lambda arms: len(arm.written) == stopped_at)
+    time.sleep(0.05)
+    assert [motor for motor, _, _ in arm.written] == list(range(1, stopped_at + 1))
+    assert rig.arms()[0].calibration is None
+
+
+def test_an_arm_back_before_its_save_ends_still_has_one_attempt(bench: Bench, rig: Rig):
+    arm = bench.add(LEFT)
+    rig.start()
+    measure(arm, rig)
+    writing, go_on = Event(), Event()
+
+    def hold(motor: int, address: int) -> None:
+        if address == 31 and not writing.is_set():
+            writing.set()
+            go_on.wait(5)
+
+    arm.before_write = hold
+    rig.calibrate("LEFT", ONE, "save")
+    assert writing.wait(5)
+    twin = PretendArm()
+    twin.positions = dict(STILL)
+    bench.arms = {Board("LEFT", "/dev/left-again", "LEFT"): twin}
+    until(rig, lambda arms: arms[0].device == "/dev/left-again" and arms[0].status == "ready")
+    assert step(rig.arms()) == "saving"
+    rig.calibrate("LEFT", TWO, "start")
+    go_on.set()
+    until(rig, lambda arms: step(arms) == "saved")
+    assert twin.written == []
+    rig.calibrate("LEFT", ONE, "cancel")
+    until(rig, lambda arms: arms[0].calibration is None)
+    rig.calibrate("LEFT", TWO, "start")
+    until(rig, lambda arms: step(arms) == "middle")
+    rig.calibrate("LEFT", TWO, "cancel")
+    until(rig, lambda arms: arms[0].calibration is None)
+
+
+def pending(folder: Path, name: str) -> None:
+    (folder / "pending").mkdir()
+    (folder / "pending" / f"{name}.json").write_text("{}")
+
+
+def test_an_earlier_unfinished_save_shows_with_the_arm_unplugged(bench: Bench, rig: Rig, tmp_path: Path):
+    pending(tmp_path, "LEFT")
+    rig.start()
+    [missing] = rig.arms()
+    assert (missing.id, missing.status, missing.unfinished) == ("LEFT", "silent", True)
+    bench.add(LEFT)
+    [found] = until(rig, lambda arms: len(arms) == 1 and arms[0].status == "ready")
+    assert found.unfinished
+
+
+def test_a_record_that_fits_two_boards_is_shown_on_neither(bench: Bench, rig: Rig, tmp_path: Path):
+    pending(tmp_path, "0")
+    bench.add(Board("1-1", "/dev/a", "0"))
+    bench.add(Board("1-2", "/dev/b", "0"))
+    rig.start()
+    arms = until(rig, lambda arms: [arm.id for arm in arms] == ["0", "1-1", "1-2"])
+    assert [arm.unfinished for arm in arms] == [True, False, False]
+
+
+def test_unreadable_records_stop_nothing_and_forget_nothing(
+    bench: Bench, rig: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pending(tmp_path, "LEFT")
+    rig.start()
+    until(rig, lambda arms: bool(arms) and arms[0].unfinished)
+
+    def refuse(folder: Path) -> set[str]:
+        raise PermissionError
+
+    monkeypatch.setattr(rig_module, "unfinished_arms", refuse)
+    bench.add(LEFT)
+    bench.add(RIGHT)
+    left, right = until(rig, lambda arms: [arm.status for arm in arms] == ["ready", "ready"])
+    assert (left.unfinished, right.unfinished) == (True, False)
