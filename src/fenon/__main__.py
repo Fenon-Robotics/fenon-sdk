@@ -81,7 +81,7 @@ def _discard_unstored(console: ConsoleSession, path: Path, token: str, *, save_s
         console.revoke(token)
 
 
-def _login(args: argparse.Namespace, *, purpose: str | None = None) -> DeviceCredentials:
+def _login(args: argparse.Namespace, *, purpose: str | None = None) -> _Choice:
     settings = Settings()
     api_base = private_url(settings.base_url)
     console = ConsoleSession(settings.console_url)
@@ -113,7 +113,7 @@ def _login(args: argparse.Namespace, *, purpose: str | None = None) -> DeviceCre
         _discard_unstored(console, path, token, save_started=save_started)
         raise
     print(f"Signed in as {_terminal_text(choice.email)}. Default project: {choice.project}.")
-    return current
+    return choice
 
 
 def _logout() -> None:
@@ -159,9 +159,7 @@ def _workstation_sign_in(args: argparse.Namespace) -> tuple[str, _Choice]:
         else:
             print(f"Signed in as {_terminal_text(choice.email)}.", flush=True)
             return console, choice
-    credentials = _login(args, purpose="workstation")
-    session = ConsoleSession(credentials.console)
-    return credentials.console, _choose(session, credentials.token, credentials.project)
+    return console, _login(args, purpose="workstation")
 
 
 def _connect_workstation(args: argparse.Namespace) -> None:

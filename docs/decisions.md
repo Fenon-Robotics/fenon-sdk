@@ -16,7 +16,7 @@ support the device exchange before users can sign in with it.
 
 Decision: `fenon workstation connect` opens `/<workspace ID>/<project ID>/workstations/this-computer` once the link is
 listening. A page left open from last time retries every second, so the command waits 2.5 seconds and opens nothing when
-one has joined. Its sign-in link adds `for=workstation` and the project, which only choose the approval page's words.
+one says it is showing this project's arms; the Workstations list, or another project's tab, doesn't count. Its sign-in link adds `for=workstation` and the project, which only choose the approval page's words.
 
 Why: the person has nothing to look up or type. Public IDs keep working when a workspace or project is renamed.
 

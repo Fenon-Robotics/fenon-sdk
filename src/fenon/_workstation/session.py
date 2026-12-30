@@ -1,7 +1,7 @@
 """Runs a workstation in the terminal until Ctrl-C: reads the arms, opens the link, says what it finds.
 
-A Console page left open from last time joins by itself within a moment, so ``open_page`` is called only when
-none has.
+A Console page left open on these arms from last time joins by itself within a moment, so ``open_page`` is
+called only when none has.
 """
 
 from __future__ import annotations
@@ -45,9 +45,9 @@ def describe(arm: ArmReading) -> str:
             return f"{name}: this arm isn't supported (motor models {models})."
 
 
-async def _open_unless_joined(link: ConsoleLink, open_page: Callable[[], None]) -> None:
+async def _open_unless_shown(link: ConsoleLink, open_page: Callable[[], None]) -> None:
     try:
-        await asyncio.wait_for(link.page_joined.wait(), WORKSTATION_LIMITS.page_wait_s)
+        await asyncio.wait_for(link.arms_shown.wait(), WORKSTATION_LIMITS.page_wait_s)
     except TimeoutError:
         await asyncio.to_thread(open_page)
 
@@ -70,7 +70,7 @@ def run_workstation(
         async with link.open(port):
             rig.start()
             say("Ready for the Console. Keep this window open while you use the arms. Press Ctrl-C to stop.")
-            opening = asyncio.create_task(_open_unless_joined(link, open_page))
+            opening = asyncio.create_task(_open_unless_shown(link, open_page))
             said: set[str] | None = None
             try:
                 while True:

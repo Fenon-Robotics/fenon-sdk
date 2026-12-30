@@ -54,7 +54,7 @@ Every file, the module that owns it, what it is for, what it may import, and its
 | `_workstation/ports.py` | `_workstation` | `UsbBoards`: which USB boards to open, their stable IDs, why one can't be opened (`BoardBusyError` with the program's name, `BoardForbiddenError`), and every later failure as an `OSError` | `_workstation.config`, `_workstation.motors`, `serial` (when used) | built |
 | `_workstation/rig.py` | `_workstation` | `Rig`: finds arms and follows each on its own thread; `ArmReading` (status, live joints, whether it is being moved) | `_workstation.config`, `_workstation.motors`, `_workstation.ports` | built |
 | `_workstation/places.py` | `_workstation` | `Places`: which arm stands where, saved in `~/.config/fenon/workstation.json` | `pydantic` | built |
-| `_workstation/link.py` | `_workstation` | `ConsoleLink`: the WebSocket on `127.0.0.1:47810` for one exact Console origin; its messages `State` and `PlaceArm` and their `LINK_VERSION` | `_workstation.*`, `pydantic`, `websockets` | built |
+| `_workstation/link.py` | `_workstation` | `ConsoleLink`: the WebSocket on `127.0.0.1:47810` for one exact Console origin; its messages `State`, `PlaceArm` and `ShowingArms`, and their `LINK_VERSION` | `_workstation.*`, `pydantic`, `websockets` | built |
 | `_workstation/pretend.py` | `_workstation` | `PretendArm`, `PretendBoards`: arms that answer real motor packets, for tests and the hidden `--pretend` | `_workstation.motors`, `_workstation.ports` | built |
 | `_workstation/session.py` | `_workstation` | `run_workstation`: the command's run until Ctrl-C and what the terminal says | `_core`, `_workstation.*` | built |
 | `models/__init__.py` | `models` | Package marker; docstring only | — | built |

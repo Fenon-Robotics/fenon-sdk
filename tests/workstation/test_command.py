@@ -79,10 +79,9 @@ def test_everyone_else_signs_in_first(
     def expired(token: str) -> None:
         raise AuthError("Run `fenon login` again.", code="invalid_credentials")
 
-    def sign_in(args: object, *, purpose: str) -> DeviceCredentials:
+    def sign_in(args: object, *, purpose: str) -> cli._Choice:
         assert purpose == "workstation"
-        monkeypatch.setattr(cli, "ConsoleSession", account)
-        return signed_in(tmp_path)
+        return cli._Choice(WORKSPACE, PROJECT, "Acme / One", "sam@example.com")
 
     monkeypatch.setattr(cli, "ConsoleSession", lambda origin: SimpleNamespace(projects=expired))
     monkeypatch.setattr(cli, "_login", sign_in)
@@ -112,9 +111,9 @@ def test_the_page_is_this_computer_in_the_chosen_project(
     assert page in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("joined", [True, False])
-def test_the_page_opens_only_when_none_has_joined(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, joined: bool
+@pytest.mark.parametrize("shown", [True, False])
+def test_the_page_opens_only_when_none_shows_the_arms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shown: bool
 ):
     from fenon._workstation.link import ConsoleLink
     from fenon._workstation.places import Places
@@ -127,12 +126,12 @@ def test_the_page_opens_only_when_none_has_joined(
         link = ConsoleLink(
             Rig(PretendBoards()), Places(tmp_path / "w.json"), computer="b", project=PROJECT, console=CONSOLE
         )
-        if joined:
-            link.page_joined.set()
-        await session._open_unless_joined(link, lambda: opened.append(None))
+        if shown:
+            link.arms_shown.set()
+        await session._open_unless_shown(link, lambda: opened.append(None))
 
     asyncio.run(run())
-    assert len(opened) == (0 if joined else 1)
+    assert len(opened) == (0 if shown else 1)
 
 
 def test_a_project_the_person_cannot_open_is_refused(
