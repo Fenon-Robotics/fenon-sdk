@@ -27,6 +27,12 @@ class WorkstationLimits:
     offset_attempts: int = 3
     nudge_ticks: int = 100
     longest_save_s: float = 30.0
+    can_bit_rate: int = 1_000_000
+    can_silence_s: float = 0.5
+    can_stall_s: float = 0.1
+    can_catch_up_s: float = 0.02
+    can_pose_window_s: float = 0.05
+    moved_degrees: float = 3.5
 
 
 WORKSTATION_LIMITS = WorkstationLimits()

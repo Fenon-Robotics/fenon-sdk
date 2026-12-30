@@ -18,7 +18,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from .config import WORKSTATION_LIMITS
 from .motors import BoardLink
@@ -34,15 +34,19 @@ else:
     TerminalError = termios.error
 
 
+ArmKind = Literal["so101", "piper"]
+
+
 @dataclass(frozen=True)
 class Board:
     id: str
     device: str
     serial: str | None = field(default=None, compare=False)
+    kind: ArmKind = field(default="so101", compare=False)
 
     @property
-    def is_known_again(self) -> bool:
-        return self.serial is not None and self.id == self.serial
+    def can_be_calibrated(self) -> bool:
+        return self.kind == "so101" and self.serial is not None and self.id == self.serial
 
 
 class BoardBusyError(OSError):
@@ -55,9 +59,21 @@ class BoardForbiddenError(OSError):
     pass
 
 
+class PresentBoards(Protocol):
+    def present(self) -> list[Board]: ...
+
+
 class Boards(Protocol):
     def present(self) -> list[Board]: ...
     def open(self, board: Board) -> BoardLink: ...
+
+
+class NoBoards:
+    def present(self) -> list[Board]:
+        return []
+
+    def open(self, board: Board) -> BoardLink:
+        raise OSError(f"{board.device} isn't here.")
 
 
 class _UsbLink:
