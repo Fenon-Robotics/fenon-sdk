@@ -29,6 +29,8 @@ class WorkstationLimits:
     longest_save_s: float = 30.0
     can_bit_rate: int = 1_000_000
     can_silence_s: float = 0.5
+    can_stall_s: float = 0.1
+    can_kernel_buffer: int = 16_384
     moved_degrees: float = 3.5
 
 

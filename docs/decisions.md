@@ -20,10 +20,17 @@ macOS has no driver for these adapters, so we speak the `gs_usb` protocol over U
 `libusb-package` carries (macOS only, about 70 kB). The adapter runs in normal mode, not listen-only: it has to
 acknowledge messages, or an arm alone with it would never get one through.
 
-AgileX's usual pair shares one bus. The robot arm reports, and the arm a person holds sends the same values as commands, so
-one adapter can be two arms: the board's ID, and the same with `-held`. An arm is live only while all three of its joint
-messages are under half a second old. Each `State` arm says its `kind`; a Piper's joints are degrees and its gripper
-millimetres.
+AgileX's usual pair shares one bus. The robot arm reports in `0x2A5` to `0x2A8`. An arm set up to be held moves its own
+reports up and sends the same values as commands (AgileX's note on `0x470`), so one adapter can be two arms:
+`piper-<serial>`, and the same with `-held`. Each of these streams is decoded on its own; a pose never mixes two.
+
+Old positions are never live. An arm needs all three joint messages under half a second old, both when its reading is made
+and when the page asks; little is allowed to wait unread, and after a stall whatever piled up is thrown away. The gripper
+goes by its own message, and is left out when that is stale or set to report an angle. Each `State` arm says its `kind`; a
+Piper's joints are degrees and its gripper millimetres.
+
+CAN and serial boards are searched for on their own threads, so a slow adapter can't hold up an SO-101. On macOS the
+adapter is claimed before anything is sent to it, so one that another program uses is left as it is.
 
 Rejected: AgileX's `piper_sdk` (needs `python-can` and a system libusb, and its interface can also move the arm); asking for
 administrator rights to switch a Linux interface on (we print the command instead).

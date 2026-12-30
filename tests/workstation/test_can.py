@@ -37,17 +37,23 @@ class Adapter:
         self.sent: list[tuple[int, int, int, int, bytes]] = []
         self.arrives: list[bytes] = []
         self.refusal: OSError | None = None
+        self.claimed = False
+        self.packet = 64
+
+    def get_active_configuration(self) -> dict[tuple[int, int], list[SimpleNamespace]]:
+        out = SimpleNamespace(bEndpointAddress=0x02, bmAttributes=2, wMaxPacketSize=32)
+        into = SimpleNamespace(bEndpointAddress=0x81, bmAttributes=2, wMaxPacketSize=self.packet)
+        return {(0, 0): [into, out]}
 
     def ctrl_transfer(self, kind: int, request: int, value: int, index: int, data: bytes | int) -> bytes:
-        if self.refusal is not None:
-            raise self.refusal
+        assert self.claimed
         if isinstance(data, int):
             return struct.pack("<10I", *F0_LIMITS)[:data]
         self.sent.append((kind, request, value, index, data))
         return b""
 
     def read(self, endpoint: int, size: int, timeout: int) -> bytes:
-        assert endpoint == 0x81
+        assert (endpoint, size) == (0x81, self.packet)
         if not self.arrives:
             raise OSError(errno.ETIMEDOUT, "Nothing yet")
         return self.arrives.pop(0)
@@ -59,12 +65,19 @@ def adapter(monkeypatch: pytest.MonkeyPatch) -> Adapter:
     adapter = Adapter()
     monkeypatch.setattr(UsbCanBoards, "_adapters", lambda self: [adapter])
     monkeypatch.setattr("usb.util.dispose_resources", lambda device: None)
+
+    def claim(device: Adapter, interface: int) -> None:
+        if device.refusal is not None:
+            raise device.refusal
+        device.claimed = True
+
+    monkeypatch.setattr("usb.util.claim_interface", claim)
     return adapter
 
 
 def test_a_usb_adapter_is_started_heard_and_stopped(adapter: Adapter):
     [board] = UsbCanBoards().present()
-    assert (board, board.serial, board.kind) == (Board("ABC", "usb-can:1:4"), "ABC", "piper")
+    assert (board, board.serial, board.kind) == (Board("piper-ABC", "usb-can:1:4"), "ABC", "piper")
     link = UsbCanBoards().open(board)
     assert adapter.sent == [
         (0x41, 0, 1, 0, bytes.fromhex("efbe0000")),
@@ -87,6 +100,35 @@ def test_a_usb_adapter_in_use_is_busy(adapter: Adapter):
     adapter.refusal = OSError(errno.EACCES, "Access denied")
     with pytest.raises(BoardBusyError):
         UsbCanBoards().open(board)
+    assert adapter.sent == []
+
+
+def test_padded_packets_lose_nothing(adapter: Adapter):
+    [board] = UsbCanBoards().present()
+    link = UsbCanBoards().open(board)
+    sent = [(0x2A5 + n, bytes([n] * 8)) for n in range(8)]
+    adapter.arrives = [
+        struct.pack("<IIBBBB8s", 0xFFFFFFFF, frame, 8, 0, 0, 0, data).ljust(64, b"\0") for frame, data in sent
+    ]
+    assert [link.receive(0.01) for _ in sent] == sent
+    adapter.arrives = [struct.pack("<IIBBBB8s", 0xFFFFFFFF, 0x2A5, 8, 0, 0, 0, bytes(8))] * 40
+    link.skip()
+    assert link.receive(0.01) is None
+
+
+def test_a_serial_number_is_read_once_and_a_missing_backend_is_no_adapters(
+    adapter: Adapter, monkeypatch: pytest.MonkeyPatch
+):
+    boards = UsbCanBoards()
+    assert boards.present() == boards.present()
+    adapter.serial_number = "CHANGED"
+    assert [board.id for board in boards.present()] == ["piper-ABC"]
+
+    def no_backend(self: UsbCanBoards) -> list[Adapter]:
+        raise ValueError("No backend available")
+
+    monkeypatch.setattr(UsbCanBoards, "_adapters", no_backend)
+    assert boards.present() == []
 
 
 def interface(
@@ -112,10 +154,10 @@ def test_linux_interfaces_are_known_by_their_adapters_serial(tmp_path: Path):
     interface(tmp_path, "can3")
     boards = KernelCanBoards(tmp_path / "net").present()
     assert [(board.id, board.device) for board in boards] == [
-        ("AAA", "can0"),
-        ("can1", "can1"),
-        ("can2", "can2"),
-        ("can3", "can3"),
+        ("piper-AAA", "can0"),
+        ("piper-can1", "can1"),
+        ("piper-can2", "can2"),
+        ("piper-can3", "can3"),
     ]
     assert {board.kind for board in boards} == {"piper"}
 
@@ -141,11 +183,14 @@ class KernelSocket:
         self.bound = address
 
     def settimeout(self, seconds: float) -> None:
-        pass
+        self.waits = True
+
+    def setblocking(self, waits: bool) -> None:
+        self.waits = waits
 
     def recv(self, size: int) -> bytes:
         if not self.arrives:
-            raise TimeoutError
+            raise TimeoutError if self.waits else BlockingIOError
         return self.arrives.pop(0)[:size]
 
     def close(self) -> None:
@@ -160,24 +205,36 @@ def test_a_linux_interface_is_listened_to(tmp_path: Path, monkeypatch: pytest.Mo
         made.append(KernelSocket(*kind))
         return made[-1]
 
-    numbers = {"AF_CAN": 29, "SOCK_RAW": 3, "CAN_RAW": 1, "SOL_CAN_RAW": 101, "CAN_RAW_FILTER": 1}
+    numbers = {
+        "AF_CAN": 29,
+        "SOCK_RAW": 3,
+        "CAN_RAW": 1,
+        "SOL_CAN_RAW": 101,
+        "CAN_RAW_FILTER": 1,
+        "SOL_SOCKET": 1,
+        "SO_RCVBUF": 8,
+    }
     masks = {"CAN_SFF_MASK": 0x7FF, "CAN_EFF_FLAG": 0x80000000, "CAN_RTR_FLAG": 0x40000000}
     monkeypatch.setattr(can, "socket", SimpleNamespace(socket=make, **numbers, **masks))
     interface(tmp_path, "can0", serial="AAA")
     link = KernelCanBoards(tmp_path / "net").open(Board("AAA", "can0", kind="piper"))
     [opened] = made
     assert (opened.kind, opened.bound) == ((29, 3, 1), ("can0",))
-    [(level, option, wanted)] = opened.options
+    [(level, option, wanted), buffer] = opened.options
+    assert buffer == (1, 8, 16_384)
     assert (level, option) == (101, 1)
     assert isinstance(wanted, bytes)
     assert struct.pack("=II", 0x2A5, 0xC00007FF) in wanted
     assert link.receive(0.01) == (0x2A6, bytes(range(8)))
     assert link.receive(0.01) is None
+    opened.arrives = [bytes(16)] * 9
+    link.skip()
+    assert link.receive(0.01) is None
 
 
 def test_nothing_can_send_a_message():
     for link in (can._KernelLink, can._UsbCanLink):
-        assert [name for name in vars(link) if not name.startswith("_")] == ["receive", "close"]
+        assert [name for name in vars(link) if not name.startswith("_")] == ["receive", "skip", "close"]
     source = Path(can.__file__).read_text(encoding="utf-8")
     assert ".send" not in source
     assert ".write(" not in source

@@ -59,6 +59,10 @@ class BoardForbiddenError(OSError):
     pass
 
 
+class PresentBoards(Protocol):
+    def present(self) -> list[Board]: ...
+
+
 class Boards(Protocol):
     def present(self) -> list[Board]: ...
     def open(self, board: Board) -> BoardLink: ...

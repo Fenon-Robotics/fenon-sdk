@@ -1,7 +1,8 @@
 """The USB-CAN adapters an arm can be behind, on macOS and Linux: finding, opening and listening.
 
-Nothing here can send a CAN message: a link only has ``receive``. The adapter does acknowledge what it hears,
-as every node on a CAN bus must, or an arm alone with it would never get a message through.
+Nothing here can send a CAN message: a link only listens. What waits unread is kept small, and ``skip`` throws
+it away after a stall, so an old position is never taken for a new one. The adapter does acknowledge what it
+hears, as every node on a CAN bus must, or an arm alone with it would never get a message through.
 
 On Linux the kernel owns the adapter as a network interface that only an administrator can switch on, so one
 that is off is a ``BoardDownError`` naming it. On macOS there is no driver, so this speaks to the adapter over
@@ -15,6 +16,7 @@ import errno
 import socket
 import struct
 import sys
+import time
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
@@ -31,6 +33,7 @@ CanFrame = tuple[int, bytes]
 
 class CanLink(Protocol):
     def receive(self, timeout_s: float) -> CanFrame | None: ...
+    def skip(self) -> None: ...
     def close(self) -> None: ...
 
 
@@ -63,7 +66,7 @@ def _boards(found: Iterable[tuple[str | None, str]]) -> list[Board]:
     found = list(found)
     counts = Counter(serial for serial, _ in found)
     return [
-        Board(serial if serial and counts[serial] == 1 else device, device, serial, kind="piper")
+        Board(f"piper-{serial if serial and counts[serial] == 1 else device}", device, serial, kind="piper")
         for serial, device in found
     ]
 
@@ -72,6 +75,7 @@ _CAN_INTERFACE = "280"
 _INTERFACE_IS_UP = 1
 _FRAME = struct.Struct("=IB3x8s")
 _SPECIAL_FRAME = 0xE0000000
+_MOST_WAITING = 4096
 
 
 class KernelCanBoards:
@@ -105,6 +109,8 @@ class _KernelLink:
             exact = can.CAN_SFF_MASK | can.CAN_EFF_FLAG | can.CAN_RTR_FLAG
             wanted = b"".join(struct.pack("=II", frame, exact) for frame in sorted(PIPER_FRAMES))
             self._socket.setsockopt(can.SOL_CAN_RAW, can.CAN_RAW_FILTER, wanted)
+            buffer = WORKSTATION_LIMITS.can_kernel_buffer
+            self._socket.setsockopt(can.SOL_SOCKET, can.SO_RCVBUF, buffer)
             self._socket.bind((interface,))
         except OSError:
             self._socket.close()
@@ -119,6 +125,12 @@ class _KernelLink:
         frame, length, data = _FRAME.unpack(raw)
         return frame, data[:length]
 
+    def skip(self) -> None:
+        self._socket.setblocking(False)
+        with suppress(BlockingIOError):
+            for _ in range(_MOST_WAITING):
+                self._socket.recv(_FRAME.size)
+
     def close(self) -> None:
         self._socket.close()
 
@@ -132,8 +144,9 @@ _LITTLE_ENDIAN = struct.pack("<I", 0x0000BEEF)
 _LIMITS = struct.Struct("<10I")
 _HOST_FRAME = struct.Struct("<IIBBBB8s")
 _RECEIVED = 0xFFFFFFFF
-_FRAMES_IN = 0x81
-_READ_SIZE = 512
+_IS_INPUT = 0x80
+_KIND, _BULK = 0x03, 0x02
+_SKIP_S = 0.05
 _TIMED_OUT = frozenset({errno.ETIMEDOUT, 60, 110})
 
 
@@ -161,6 +174,9 @@ def bit_timing(limits: tuple[int, ...]) -> tuple[int, int, int, int, int]:
 
 
 class UsbCanBoards:
+    def __init__(self) -> None:
+        self._serials: dict[str, str | None] = {}
+
     def _adapters(self) -> list[Any]:
         libusb: Any = import_module("libusb_package")
         core: Any = import_module("usb.core")
@@ -169,10 +185,14 @@ class UsbCanBoards:
 
     def present(self) -> list[Board]:
         try:
-            adapters = self._adapters()
-        except OSError:
+            adapters = {_place(adapter): adapter for adapter in self._adapters()}
+        except (OSError, ValueError):
             return []
-        return _boards((_serial(adapter), _place(adapter)) for adapter in adapters)
+        self._serials = {
+            place: self._serials[place] if place in self._serials else _serial(adapter)
+            for place, adapter in adapters.items()
+        }
+        return _boards((serial, place) for place, serial in self._serials.items())
 
     def open(self, board: Board) -> CanLink:
         for adapter in self._adapters():
@@ -192,11 +212,21 @@ def _serial(adapter: Any) -> str | None:
         return None
 
 
+def _input(adapter: Any) -> tuple[int, int]:
+    for endpoint in adapter.get_active_configuration()[(0, 0)]:
+        if endpoint.bEndpointAddress & _IS_INPUT and endpoint.bmAttributes & _KIND == _BULK:
+            return endpoint.bEndpointAddress, endpoint.wMaxPacketSize
+    raise OSError(errno.ENODEV, "This CAN adapter has nothing to read from.")
+
+
 class _UsbCanLink:
     def __init__(self, adapter: Any) -> None:
         self._adapter = adapter
         self._waiting: list[CanFrame] = []
+        util: Any = import_module("usb.util")
         try:
+            util.claim_interface(adapter, 0)
+            self._input, self._packet_size = _input(adapter)
             adapter.ctrl_transfer(_TO_ADAPTER, _HOST_FORMAT, 1, 0, _LITTLE_ENDIAN)
             self._set_mode(_RESET)
             limits = adapter.ctrl_transfer(_FROM_ADAPTER, _TIMING_LIMITS, 0, 0, _LIMITS.size)
@@ -215,7 +245,8 @@ class _UsbCanLink:
     def receive(self, timeout_s: float) -> CanFrame | None:
         if not self._waiting:
             try:
-                raw = bytes(self._adapter.read(_FRAMES_IN, _READ_SIZE, max(1, int(timeout_s * 1000))))
+                timeout_ms = max(1, int(timeout_s * 1000))
+                raw = bytes(self._adapter.read(self._input, self._packet_size, timeout_ms))
             except OSError as error:
                 if error.errno in _TIMED_OUT:
                     return None
@@ -225,6 +256,12 @@ class _UsbCanLink:
                 if echo == _RECEIVED and not frame & _SPECIAL_FRAME:
                     self._waiting.append((frame, data[:length]))
         return self._waiting.pop(0) if self._waiting else None
+
+    def skip(self) -> None:
+        until = time.monotonic() + _SKIP_S
+        while time.monotonic() < until and self.receive(0.001) is not None:
+            self._waiting.clear()
+        self._waiting.clear()
 
     def _let_go(self) -> None:
         util: Any = import_module("usb.util")

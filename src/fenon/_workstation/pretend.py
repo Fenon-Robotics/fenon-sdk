@@ -137,6 +137,7 @@ class PretendPiperPair:
         self.unplugged = False
         self.closed = False
         self.speaks = {"robot", "held"}
+        self.before_receive: Callable[[], object] | None = None
         self.angles: dict[str, float] | None = None
         self._monotonic = monotonic
         self._waiting: list[CanFrame] = []
@@ -158,6 +159,8 @@ class PretendPiperPair:
         return [*moves, (gripper, struct.pack(">ihBB", values[6], 0, 0, 0))]
 
     def receive(self, timeout_s: float) -> CanFrame | None:
+        if self.before_receive is not None:
+            self.before_receive()
         if self.unplugged:
             raise OSError("The adapter was unplugged.")
         if not self._waiting:
@@ -165,13 +168,16 @@ class PretendPiperPair:
             self._waiting = [frame for who in sorted(self.speaks) for frame in self._frames(who)]
         return self._waiting.pop(0) if self._waiting else None
 
+    def skip(self) -> None:
+        self._waiting.clear()
+
     def close(self) -> None:
         self.closed = True
 
 
 class PretendPipers:
     def present(self) -> list[Board]:
-        return [Board("PRETEND-CAN", "pretend-can", "PRETEND-CAN", kind="piper")]
+        return [Board("piper-PRETEND", "pretend-can", "PRETEND", kind="piper")]
 
     def open(self, board: Board) -> CanLink:
         return PretendPiperPair()
