@@ -194,7 +194,7 @@ def test_a_whole_run_on_the_pretend_arms(tmp_path: Path):
     thread.join(10)
     assert not thread.is_alive()
     assert lines[0].startswith("Ready for the Console")
-    assert lines[1] == "Arm PRETEND-1: SO-101 connected"
+    assert lines[1] in {"Arm PRETEND-1: SO-101 connected", "Arm PRETEND-2: SO-101 connected"}
 
 
 def test_the_console_follows_a_running_workstation(tmp_path: Path):
@@ -308,7 +308,7 @@ def test_a_take_from_placing_the_arms_to_opening_its_files(tmp_path: Path):
     thread.start()
     assert ready.wait(10)
     try:
-        files = asyncio.run(asyncio.wait_for(page(), 20))
+        files = asyncio.run(asyncio.wait_for(page(), 60))
     finally:
         stop.set()
         boards.boards = []

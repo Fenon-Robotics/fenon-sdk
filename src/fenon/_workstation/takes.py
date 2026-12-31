@@ -258,6 +258,7 @@ class Recorder:
 class _Sources:
     def __init__(self) -> None:
         self._last: dict[str, tuple[float, int]] = {}
+        self._cameras: dict[CameraView, str] = {}
 
     def has_fresh_arms(self, samples: Mapping[str, PairSample | None], now: float) -> bool:
         oldest, uses = WORKSTATION_LIMITS.sample_max_age_s, WORKSTATION_LIMITS.sample_uses
@@ -271,7 +272,10 @@ class _Sources:
     ) -> bool:
         oldest, uses = WORKSTATION_LIMITS.picture_max_age_s, WORKSTATION_LIMITS.picture_uses
         return all(
-            view in pictures and self._is_fresh(view, pictures[view].at, now, oldest, uses) for view in views
+            view in pictures
+            and self._cameras.setdefault(view, pictures[view].camera) == pictures[view].camera
+            and self._is_fresh(view, pictures[view].at, now, oldest, uses)
+            for view in views
         )
 
     def _is_fresh(self, source: str, at: float, now: float, oldest: float, uses: int) -> bool:

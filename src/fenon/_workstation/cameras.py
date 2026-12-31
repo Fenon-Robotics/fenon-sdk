@@ -54,6 +54,7 @@ class CameraReading:
 class Picture:
     at: float
     frame: Frame
+    camera: str
 
 
 class _Saved(BaseModel):
@@ -212,7 +213,7 @@ class Cameras:
             for frame in self._feeds.pictures(camera.device, camera.stop):
                 if camera.stop.is_set():
                     return
-                picture = Picture(self._monotonic(), as_recorded(frame))
+                picture = Picture(self._monotonic(), as_recorded(frame), camera.device.id)
                 with self._lock:
                     camera.picture = picture
         camera.failed = True

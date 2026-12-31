@@ -572,3 +572,34 @@ def test_letting_go_of_a_silent_arm_we_know_is_remembered(bench: Bench, rig: Rig
     bench.robot.silent = set()
     until(rig, lambda: not is_on(bench.robot))
     until(rig, lambda: rig.maybe_on() == [])
+
+
+def test_a_start_called_off_never_makes_an_arm_ours(bench: Bench, rig: Rig):
+    arm = bench.robot
+    arm.registers[2].update({40: 1, 42: 2048, 46: 100})
+    waiting, going = Event(), Event()
+
+    def pause(motor: int, address: int) -> None:
+        if not waiting.is_set():
+            waiting.set()
+            going.wait(5)
+
+    arm.before_write = pause
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, waiting.is_set, stay="one")
+    rig.follow("HAND", "ROBOT", "one", "hold")
+    going.set()
+    until(rig, lambda: rig.pairs() == [])
+    until(rig, lambda: arm.registers[1][46] == 0 and arm.registers[2][46] == 100)
+    assert rig.maybe_on() == []
+    rig.close()
+    assert arm.registers[2][40] == 1
+
+
+def test_letting_go_by_the_name_an_arm_had_a_moment_ago(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(ROBOT)
+    bench.arms[Board("20-1", ROBOT.device, ROBOT.serial)] = arm
+    until(rig, lambda: rig.maybe_on() == ["20-1"])
+    rig.let_go("ROBOT")
+    until(rig, lambda: not is_on(arm))

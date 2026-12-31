@@ -322,6 +322,25 @@ def test_finishing_a_take_never_waits_and_survives_leaving(tmp_path: Path, monke
     talk(tmp_path / "w.json", page)
 
 
+def test_a_place_is_saved_even_if_the_page_leaves_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path, busy = tmp_path / "w.json", Event()
+    save = Places.save
+    monkeypatch.setattr(Places, "save", lambda self: (busy.wait(5), save(self)))
+
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            for arm, role in (("A1", "leader"), ("B2", "follower")):
+                place = {"side": "left", "role": role}
+                await socket.send(json.dumps({"type": "place_arm", "arm": arm, "place": place}))
+            while await placed(socket, "B2") is None:
+                pass
+        busy.set()
+        while Places(path).of("B2") is None:
+            await asyncio.sleep(0.01)
+
+    talk(path, page)
+
+
 def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     film = bytes(range(256)) * 10_000
     path = tmp_path / "scene.mp4"

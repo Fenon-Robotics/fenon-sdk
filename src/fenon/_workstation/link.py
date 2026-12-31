@@ -276,6 +276,7 @@ class ConsoleLink:
         self._console = console
         self._attempts: dict[tuple[str, str], ServerConnection] = {}
         self._sessions: dict[tuple[str, str, str], ServerConnection] = {}
+        self._working: set[asyncio.Task[None]] = set()
         self.arms_shown = asyncio.Event()
 
     def state(self) -> State:
@@ -321,8 +322,10 @@ class ConsoleLink:
         sending = asyncio.create_task(self._send_state(page))
         watching: asyncio.Task[None] | None = None
         opening: asyncio.Task[None] | None = None
-        chores: asyncio.Queue[_Chore] = asyncio.Queue()
+        chores: asyncio.Queue[_Chore | None] = asyncio.Queue()
         working = asyncio.create_task(self._do(chores))
+        self._working.add(working)
+        working.add_done_callback(self._working.discard)
         try:
             with suppress(ConnectionClosed):
                 async for message in page:
@@ -367,7 +370,7 @@ class ConsoleLink:
                         self.arms_shown.set()
         finally:
             sending.cancel()
-            working.cancel()
+            chores.put_nowait(None)
             for task in (watching, opening):
                 if task is not None:
                     task.cancel()
@@ -385,9 +388,9 @@ class ConsoleLink:
         here = any(arm.id == request.arm for arm in self._rig.arms())
         return here or (request.place is None and self._places.of(request.arm) is not None)
 
-    async def _do(self, chores: asyncio.Queue[_Chore]) -> None:
-        while True:
-            match await chores.get():
+    async def _do(self, chores: asyncio.Queue[_Chore | None]) -> None:
+        while (chore := await chores.get()) is not None:
+            match chore:
                 case PlaceArm():
                     await asyncio.to_thread(self._places.save)
                 case PlaceCamera(camera=camera, view=view):

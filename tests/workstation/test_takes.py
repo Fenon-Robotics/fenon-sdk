@@ -169,6 +169,17 @@ def test_a_camera_or_an_arm_that_stops_ends_the_take_and_says_why(
     assert (recorder.state.number, recorder.state.problem) == (2, "arm")
 
 
+def test_another_camera_in_the_same_place_ends_the_take(recorder: Recorder, cameras: Cameras):
+    cameras.put(FIRST, "scene")
+    cameras.put(SECOND, "side")
+    until(lambda: len(cameras.pictures()) == 2)
+    recorder.record("Move the cube", [ARM], ["scene"])
+    until(lambda: recorder.state.seconds >= 0.2)
+    cameras.put(SECOND, "scene")
+    until(lambda: recorder.state.step == "check")
+    assert recorder.state.problem == "camera"
+
+
 def test_a_frozen_picture_is_used_five_times_at_most(
     feeds: PretendCameras, recorder: Recorder, cameras: Cameras, tmp_path: Path
 ):

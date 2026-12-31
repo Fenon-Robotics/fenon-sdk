@@ -192,6 +192,7 @@ class Rig:
         self._partly_on: dict[str, set[int]] = {}
         self._seen: dict[str, Board] = {}
         self._known: set[str] = set()
+        self._renamed: dict[str, str] = {}
         self._unfinished: set[str] = set()
         self._lock = Lock()
         self._scan = Lock()
@@ -315,6 +316,8 @@ class Rig:
 
     def let_go(self, arm: str) -> None:
         with self._lock:
+            while arm not in self._seen and arm in self._renamed:
+                arm = self._renamed[arm]
             if arm in self._known | self._switched_on:
                 self._releases.add(arm)
             for pair in [pair for pair in self._pairs if arm in (pair.leader, pair.follower)]:
@@ -382,6 +385,8 @@ class Rig:
             if old is not None:
                 self._rename(old, board.id)
                 del self._seen[old]
+                self._renamed[old] = board.id
+            self._renamed.pop(board.id, None)
             self._seen[board.id] = board
 
     def _name_before(self, board: Board, present: Sequence[Board]) -> str | None:
@@ -599,7 +604,7 @@ class Rig:
     def _release_at_end(self, arm: str, bus: MotorBus) -> None:
         until = self._monotonic() + WORKSTATION_LIMITS.release_at_end_s
         with suppress(OSError):
-            while self._is_wanted_off(arm) and self._monotonic() < until:
+            while self._has_power_to_drop(arm) and self._monotonic() < until:
                 self._release(arm, bus)
 
     def _read_arm(self, reader: _Reader, bus: MotorBus) -> None:
@@ -710,6 +715,9 @@ class Rig:
             return
         pair.reader = reader
         follower: Follower | None = None
+        has_moved = False
+        with self._lock:
+            was_ours = arm in self._switched_on
         try:
             follower = Follower(
                 bus, monotonic=self._monotonic, before_power=lambda: self._note_power(arm, bus)
@@ -723,6 +731,7 @@ class Rig:
                 if state.reason == "page_gone" and pair.held.is_set():
                     state = replace(state, reason="asked")
                 is_moving = state.step in ("joining", "following")
+                has_moved = has_moved or is_moving
                 with self._lock:
                     pair.state = state
                     pair.sample = PairSample(began, joints, dict(follower.goals)) if is_moving else None
@@ -740,6 +749,8 @@ class Rig:
                 pair.sample = None
                 if follower is not None and follower.left_on:
                     self._partly_on[arm] = set(follower.left_on)
+                if not has_moved and not was_ours:
+                    self._switched_on.discard(arm)
                 if not pair.is_over:
                     pair.problem = "arm_lost"
 

@@ -96,10 +96,10 @@ def read_pace(bus: MotorBus) -> Pace:
     }
 
 
-def put_pace(bus: MotorBus, pace: Pace) -> None:
+def put_pace(bus: MotorBus, pace: Pace, may_write: Callable[[], bool] = lambda: True) -> None:
     for motor, (acceleration, speed) in pace.items():
-        set_register(bus, motor, _ACCELERATION, 1, acceleration)
-        set_register(bus, motor, _GOAL_SPEED, 2, speed)
+        set_register(bus, motor, _ACCELERATION, 1, acceleration, may_write)
+        set_register(bus, motor, _GOAL_SPEED, 2, speed, may_write)
 
 
 def switch_off(
@@ -212,7 +212,7 @@ class Follower:
         self._before_power()
         is_done = False
         try:
-            put_pace(self._bus, dict.fromkeys(SO101_JOINTS.values(), pace))
+            put_pace(self._bus, dict.fromkeys(SO101_JOINTS.values(), pace), may_move)
             for name, motor in SO101_JOINTS.items():
                 if not self._aim(name, motor, lambda name=name: is_ready(name)):
                     return False
