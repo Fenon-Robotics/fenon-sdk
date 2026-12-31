@@ -74,6 +74,13 @@ def until(wanted: Callable[[], bool]) -> None:
     pytest.fail("Never happened.")
 
 
+def names(recorder: Recorder, number: int) -> list[str]:
+    files = recorder.files(number)
+    for file in files.values():
+        file.close()
+    return sorted(files)
+
+
 def reading(cameras: Cameras, camera: str) -> CameraReading:
     return next(found for found in cameras.readings() if found.id == camera)
 
@@ -283,13 +290,13 @@ def test_takes_are_found_again_and_an_unanswered_one_is_not(
     recorder.stop()
     until(lambda: recorder.state.step == "check")
     again = Recorder(bench, cameras.pictures, tmp_path / "takes")
-    assert recorder.files(2)
+    assert names(recorder, 2)
     again.start()
     assert [(take.number, take.worked) for take in again.takes[1]] == [(1, False)]
-    assert sorted(again.files(1)) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
+    assert names(again, 1) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
     again.delete(1)
     assert again.takes[1] == []
-    assert again.files(1) == {}
+    assert names(again, 1) == []
 
 
 def test_a_take_that_could_not_be_deleted_stays_in_the_list(
@@ -310,7 +317,7 @@ def test_a_take_that_could_not_be_deleted_stays_in_the_list(
     with pytest.raises(PermissionError):
         recorder.delete(1)
     assert [take.number for take in recorder.takes[1]] == [1]
-    assert recorder.files(1)
+    assert names(recorder, 1)
 
 
 def test_only_the_take_on_screen_can_be_answered(recorder: Recorder, cameras: Cameras):

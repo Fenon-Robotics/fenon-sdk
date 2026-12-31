@@ -517,3 +517,58 @@ def test_an_unanswered_let_go_is_named_even_for_an_arm_we_never_switched_on(benc
     rig.let_go("ROBOT")
     rig.close()
     assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_a_new_socket_waits_for_the_old_ones_unfinished_business(bench: Bench, rig: Rig):
+    arm, stuck, going = bench.robot, Event(), Event()
+
+    def fail(motor: int, address: int) -> None:
+        if (motor, address) == (3, 40) and arm.registers[2][40]:
+            stuck.set()
+            going.wait(5)
+            raise OSError("The board was unplugged.")
+
+    arm.before_write = fail
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, stuck.is_set, stay="one")
+    del bench.arms[ROBOT]
+    bench.arms[Board("ROBOT", "/dev/other", ROBOT.serial)] = arm
+    time.sleep(0.1)
+    rig.follow("HAND", "ROBOT", "two", "start")
+    assert "two" not in [found.session for found in rig.pairs()]
+    arm.before_write = None
+    going.set()
+    until(rig, lambda: not is_on(arm) and robot(rig).status == "ready")
+
+
+def test_one_of_two_boards_with_the_same_serial_can_change_sockets(bench: Bench, tmp_path: Path):
+    hand, arm = bench.hand, bench.robot
+    first, second = Board("20-1", "/dev/a", "SAME"), Board("20-2", "/dev/b", "SAME")
+    bench.arms = {first: hand, second: arm}
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+    until(rig, lambda: [found.status for found in rig.arms()] == ["ready", "ready"])
+    rig.follow("20-1", "20-2", "one", "start")
+    ends = time.monotonic() + 5
+    while step(rig) != "following" and time.monotonic() < ends:
+        rig.follow("20-1", "20-2", "one", "stay")
+        time.sleep(0.002)
+    assert step(rig) == "following"
+    del bench.arms[second]
+    until(rig, lambda: any(found.id == "20-2" and found.status == "silent" for found in rig.arms()))
+    rig.let_go("20-2")
+    bench.arms[Board("20-3", "/dev/c", "SAME")] = arm
+    until(rig, lambda: not is_on(arm))
+    until(rig, lambda: rig.maybe_on() == [])
+    rig.close()
+
+
+def test_letting_go_of_a_silent_arm_we_know_is_remembered(bench: Bench, rig: Rig):
+    bench.robot.registers[4][40] = 1
+    bench.robot.silent = {4}
+    until(rig, lambda: robot(rig).status == "silent")
+    rig.let_go("ROBOT")
+    assert robot(rig).motors_on
+    bench.robot.silent = set()
+    until(rig, lambda: not is_on(bench.robot))
+    until(rig, lambda: rig.maybe_on() == [])

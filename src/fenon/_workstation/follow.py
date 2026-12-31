@@ -264,6 +264,7 @@ class Follower:
                 goal = self._next_goal(name, reach)
                 if self._send_goal(motor, goal):
                     self._goals[name] = goal
+                    self._keep_pace()
                     break
             else:
                 raise MotorSilentError(f"Motor {motor} didn't confirm its goal.")
@@ -275,8 +276,7 @@ class Follower:
     ) -> bool:
         at = self.joints[name] = self._bus.position(motor)
         ahead = WORKSTATION_LIMITS.furthest_lead_ticks
-        if self._monotonic() - self._round_began > WORKSTATION_LIMITS.longest_round_s:
-            raise MotorSilentError("The motors answer too slowly to be moved.")
+        self._keep_pace()
         if not may_move():
             self.state = FollowState("holding", "page_gone")
             return False
@@ -285,21 +285,34 @@ class Follower:
             self.state = FollowState("holding", "leader_lost")
             return False
         if name == _FREE_JOINT and abs(at - self._goals[name]) > TICKS_PER_TURN // 2:
-            self._stay_here(name, motor)
-            self.state = FollowState("holding", "forced")
+            self._stay_here(name, motor, leader, may_move)
             return False
         if abs(self._inside(name, at) - at) > ahead:
             self.state = FollowState("holding", "forced")
             return False
         return True
 
-    def _stay_here(self, name: str, motor: int) -> None:
+    def _keep_pace(self) -> None:
+        if self._monotonic() - self._round_began > WORKSTATION_LIMITS.longest_round_s:
+            raise MotorSilentError("The motors answer too slowly to be moved.")
+
+    def _stay_here(
+        self, name: str, motor: int, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]
+    ) -> None:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
             at = self.joints[name] = self._bus.position(motor)
+            self._keep_pace()
+            if not may_move():
+                self.state = FollowState("holding", "page_gone")
+                return
+            if self._fresh(leader) is None:
+                self.state = FollowState("holding", "leader_lost")
+                return
             self._send_goal(motor, at % TICKS_PER_TURN)
             goal = self._bus.number(motor, _GOAL_POSITION)
             if abs(goal - at % TICKS_PER_TURN) <= WORKSTATION_LIMITS.still_ticks:
                 self._goals[name] = goal
+                self.state = FollowState("holding", "forced")
                 return
         raise MotorSilentError(f"Motor {motor} didn't take its own position as its goal.")
 

@@ -531,3 +531,44 @@ def test_a_forced_wrist_is_only_said_to_hold_once_its_motor_agrees():
     with pytest.raises(MotorSilentError):
         pair.step(wrist_roll=3790)
     assert pair.follower.state.step != "holding"
+
+
+@pytest.mark.parametrize("stops", ["page", "time"])
+def test_a_forced_wrist_gets_no_new_goal_once_the_page_or_the_time_is_gone(stops: str):
+    pair = Pair(arm_at(wrist_roll=3700))
+    for _ in range(60):
+        pair.step(wrist_roll=3790)
+    pair.arm.stuck = {5: 2}
+    reads: list[None] = []
+
+    def read() -> None:
+        reads.append(None)
+        if len(reads) == 6:
+            if stops == "page":
+                pair.may_move = lambda: False
+            else:
+                pair.now += 0.2
+
+    pair.now += PERIOD
+    lead = LeaderSample(pair.now, {**MIDDLE, "wrist_roll": 3790}, (1000, 3096))
+    pair.arm.written.clear()
+    pair.arm.before_read = read
+    if stops == "page":
+        pair.follower.step(lambda: lead, lambda: pair.may_move())
+        assert pair.follower.state.step == "holding"
+    else:
+        with pytest.raises(MotorSilentError, match="too slowly"):
+            pair.follower.step(lambda: lead, lambda: pair.may_move())
+    assert 5 not in [motor for motor, _, _ in pair.arm.written]
+
+
+def test_a_late_last_answer_ends_the_copying_too():
+    pair = Pair(arm_at())
+    pair.join()
+
+    def late(motor: int, address: int) -> None:
+        pair.now += 0.2 if (motor, address) == (6, 42) else 0
+
+    pair.arm.before_write = late
+    with pytest.raises(MotorSilentError, match="too slowly"):
+        pair.step()

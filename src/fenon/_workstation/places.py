@@ -43,14 +43,21 @@ class Places:
             return self._arms.get(arm)
 
     def put(self, arm: str, place: Place | None) -> None:
-        with self._saving:
+        self.change(arm, place)
+        self.save()
+
+    def change(self, arm: str, place: Place | None) -> None:
+        with self._lock:
+            arms = {other: kept for other, kept in self._arms.items() if other != arm and kept != place}
+            if place is not None:
+                arms[arm] = place
+            self._arms = arms
+
+    def save(self) -> None:
+        with self._saving, suppress(OSError):
             with self._lock:
-                arms = {other: kept for other, kept in self._arms.items() if other != arm and kept != place}
-                if place is not None:
-                    arms[arm] = place
-                self._arms = arms
-            with suppress(OSError):
-                self._save(arms)
+                arms = self._arms
+            self._save(arms)
 
     def _save(self, arms: dict[str, Place]) -> None:
         self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

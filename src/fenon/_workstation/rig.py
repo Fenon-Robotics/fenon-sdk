@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -164,7 +164,8 @@ class _Reader:
     stop: Event = field(default_factory=Event)
     thread: Thread | None = None
     attempt: _Attempt | None = None
-    before: _Reader | None = None
+    before: tuple[_Reader, ...] = ()
+    present: tuple[Board, ...] = ()
     closed: Event = field(default_factory=Event)
 
 
@@ -190,6 +191,7 @@ class Rig:
         self._paces: dict[str, Pace] = {}
         self._partly_on: dict[str, set[int]] = {}
         self._seen: dict[str, Board] = {}
+        self._known: set[str] = set()
         self._unfinished: set[str] = set()
         self._lock = Lock()
         self._scan = Lock()
@@ -223,8 +225,9 @@ class Rig:
     def _reopen_what_is_on(self) -> None:
         until = self._monotonic() + WORKSTATION_LIMITS.reopen_at_end_s
         while self.maybe_on() and self._monotonic() < until:
-            for board in self._boards.present():
-                self._recognise(board)
+            present = self._boards.present()
+            for board in present:
+                self._recognise(board, present)
                 if board.id in self.maybe_on():
                     with suppress(OSError):
                         bus = MotorBus(self._boards.open(board))
@@ -312,11 +315,7 @@ class Rig:
 
     def let_go(self, arm: str) -> None:
         with self._lock:
-            is_here = any(
-                reader.board.id == arm and reader.board.kind == "so101" and reader.reading.status == "ready"
-                for reader in self._readers.values()
-            )
-            if is_here or arm in self._switched_on:
+            if arm in self._known | self._switched_on:
                 self._releases.add(arm)
             for pair in [pair for pair in self._pairs if arm in (pair.leader, pair.follower)]:
                 pair.ended.set()
@@ -372,22 +371,33 @@ class Rig:
                 self._paces.pop(arm, None)
 
     def _take_over(self, reader: _Reader) -> None:
-        if reader.before is not None:
-            reader.before.closed.wait()
+        for before in reader.before:
+            before.closed.wait()
         if reader.board.kind == "so101":
-            self._recognise(reader.board)
+            self._recognise(reader.board, reader.present)
 
-    def _recognise(self, board: Board) -> None:
+    def _recognise(self, board: Board, present: Sequence[Board]) -> None:
         with self._lock:
-            place = board.device, board.serial
-            for old, seen in list(self._seen.items()):
-                if old != board.id and board.serial is not None and (seen.device, seen.serial) == place:
-                    self._rename(old, board.id)
-                    del self._seen[old]
+            old = self._name_before(board, present)
+            if old is not None:
+                self._rename(old, board.id)
+                del self._seen[old]
             self._seen[board.id] = board
 
+    def _name_before(self, board: Board, present: Sequence[Board]) -> str | None:
+        if board.serial is None or board.id in self._seen:
+            return None
+        twins = {arm: seen for arm, seen in self._seen.items() if seen.serial == board.serial}
+        for arm, seen in twins.items():
+            if seen.device == board.device:
+                return arm
+        here = {(other.id, other.device) for other in present}
+        gone = [arm for arm, seen in twins.items() if (seen.id, seen.device) not in here]
+        new = [other for other in present if other.serial == board.serial and other.id not in self._seen]
+        return gone[0] if len(gone) == len(new) == 1 else None
+
     def _rename(self, old: str, new: str) -> None:
-        for arms in (self._switched_on, self._releases):
+        for arms in (self._switched_on, self._releases, self._known):
             if old in arms:
                 arms.discard(old)
                 arms.add(new)
@@ -460,11 +470,10 @@ class Rig:
         with self._lock:
             if self._stop.is_set():
                 return
-            replaced: dict[str, _Reader] = {}
             for device, reader in list(self._readers.items()):
                 if reader.source is source and present.get(device) != reader.board:
                     reader.stop.set()
-                    replaced[device] = self._readers.pop(device)
+                    del self._readers[device]
                     self._leaving.append(reader)
                     for pair in self._pairs:
                         if pair.follower == reader.board.id:
@@ -475,8 +484,13 @@ class Rig:
             for device, board in present.items():
                 if device not in self._readers:
                     reader = _Reader(source, board, ArmReading(board.id, device, "looking", board.kind))
-                    reader.before = replaced.get(device) or next(
-                        (gone for gone in self._leaving if gone.board.device == device), None
+                    reader.present = tuple(present.values())
+                    reader.before = tuple(
+                        gone
+                        for gone in self._leaving
+                        if gone.board.device == device
+                        or gone.board.id == board.id
+                        or (board.serial is not None and gone.board.serial == board.serial)
                     )
                     reader.thread = Thread(
                         target=self._read_loop, args=(reader,), name=f"fenon-arm-{board.id}", daemon=True
@@ -594,6 +608,8 @@ class Rig:
         if set(models) != {SO101_MODEL_NUMBER}:
             self._report(reader, replace(ready, status="unsupported", motor_models=models))
             return
+        with self._lock:
+            self._known.add(reader.board.id)
         ready = replace(ready, can_calibrate=reader.board.can_be_calibrated)
         ready = replace(
             ready,

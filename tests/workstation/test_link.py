@@ -326,7 +326,7 @@ def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.Monke
     film = bytes(range(256)) * 10_000
     path = tmp_path / "scene.mp4"
     path.write_bytes(film)
-    monkeypatch.setattr(Recorder, "files", lambda *_: {"scene.mp4": path})
+    monkeypatch.setattr(Recorder, "files", lambda *_: {"scene.mp4": path.open("rb")})
 
     async def page(port: int) -> None:
         async with connect(
@@ -342,6 +342,7 @@ def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.Monke
                     more = json.loads(header)["more"]
                     assert json.loads(header)["request"] == "request-1"
                     parts.append(data)
+                    path.unlink(missing_ok=True)
         assert len(parts) == 3
         assert b"".join(parts) == film
 

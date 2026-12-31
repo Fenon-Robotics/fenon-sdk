@@ -426,14 +426,16 @@ def test_an_arm_back_before_its_save_ends_still_has_one_attempt(bench: Bench, ri
     twin = PretendArm()
     twin.positions = dict(STILL)
     bench.arms = {Board("LEFT", "/dev/left-again", "LEFT"): twin}
-    until(rig, lambda arms: arms[0].device == "/dev/left-again" and arms[0].status == "ready")
+    until(rig, lambda arms: arms[0].device == "/dev/left-again")
+    time.sleep(0.05)
+    assert rig.arms()[0].status == "looking"
     assert step(rig.arms()) == "saving"
     rig.calibrate("LEFT", TWO, "start")
     go_on.set()
     until(rig, lambda arms: step(arms) == "saved")
     assert twin.written == []
     rig.calibrate("LEFT", ONE, "cancel")
-    until(rig, lambda arms: arms[0].calibration is None)
+    until(rig, lambda arms: arms[0].calibration is None and arms[0].status == "ready")
     rig.calibrate("LEFT", TWO, "start")
     until(rig, lambda arms: step(arms) == "middle")
     rig.calibrate("LEFT", TWO, "cancel")

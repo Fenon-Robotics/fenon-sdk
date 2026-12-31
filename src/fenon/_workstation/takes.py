@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import Literal, Protocol
+from typing import BinaryIO, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
 
@@ -180,14 +180,15 @@ class Recorder:
                 self._takes = {at: take for at, take in self._takes.items() if at != number}
                 self._changes += 1
 
-    def files(self, number: int) -> dict[str, Path]:
+    def files(self, number: int) -> dict[str, BinaryIO]:
         with self._disk:
             with self._lock:
                 is_waiting = self._state.step == "check" and self._state.number == number
                 if not is_waiting and number not in self._takes:
                     return {}
             folder = self._folder / _UNANSWERED if is_waiting else self._place(number)
-            return {path.name: path for path in sorted(folder.iterdir()) if path.suffix in (".mp4", ".jsonl")}
+            paths = [path for path in sorted(folder.iterdir()) if path.suffix in (".mp4", ".jsonl")]
+            return {path.name: path.open("rb") for path in paths}
 
     def close(self) -> None:
         with self._lock:

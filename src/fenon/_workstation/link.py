@@ -23,8 +23,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
-from typing import Annotated, Literal
+from io import SEEK_CUR
+from typing import Annotated, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from websockets.asyncio.server import ServerConnection, serve
@@ -231,12 +231,11 @@ _PageMessage = _Chore | _NoWait
 _PAGE_MESSAGE: TypeAdapter[_PageMessage] = TypeAdapter(Annotated[_PageMessage, Field(discriminator="type")])
 
 
-def _part_of(path: Path, part: int) -> tuple[bytes, bool]:
-    size = WORKSTATION_LIMITS.file_part_bytes
-    with path.open("rb") as file:
-        file.seek(part * size)
-        data = file.read(size)
-        return data, bool(file.read(1))
+def _part_of(file: BinaryIO) -> tuple[bytes, bool]:
+    data = file.read(WORKSTATION_LIMITS.file_part_bytes)
+    more = file.read(1)
+    file.seek(-len(more), SEEK_CUR)
+    return data, bool(more)
 
 
 def _with_header(header: BaseModel, data: bytes) -> bytes:
@@ -332,7 +331,11 @@ class ConsoleLink:
                     except ValidationError:
                         await page.close(_REFUSED, "Unknown message")
                         return
-                    if isinstance(request, _Chore):
+                    if isinstance(request, PlaceArm):
+                        if self._may_place(request):
+                            self._places.change(request.arm, request.place)
+                            chores.put_nowait(request)
+                    elif isinstance(request, _Chore):
                         chores.put_nowait(request)
                     elif isinstance(request, CalibrateArm):
                         attempt = (request.arm, request.attempt)
@@ -375,19 +378,18 @@ class ConsoleLink:
                 self._rig.follow(*session, "leave")
                 del self._sessions[session]
 
-    async def _place(self, request: PlaceArm) -> None:
+    def _may_place(self, request: PlaceArm) -> bool:
         copying = {arm for pair in self._rig.pairs() for arm in (pair.leader, pair.follower)}
         if request.arm in copying or any(self._places.of(arm) == request.place for arm in copying):
-            return
+            return False
         here = any(arm.id == request.arm for arm in self._rig.arms())
-        if here or (request.place is None and self._places.of(request.arm) is not None):
-            await asyncio.to_thread(self._places.put, request.arm, request.place)
+        return here or (request.place is None and self._places.of(request.arm) is not None)
 
     async def _do(self, chores: asyncio.Queue[_Chore]) -> None:
         while True:
             match await chores.get():
-                case PlaceArm() as request:
-                    await self._place(request)
+                case PlaceArm():
+                    await asyncio.to_thread(self._places.save)
                 case PlaceCamera(camera=camera, view=view):
                     await asyncio.to_thread(self._cameras.put, camera, view)
                 case AnswerTake(number=number, worked=worked):
@@ -400,15 +402,18 @@ class ConsoleLink:
     async def _send_take(self, page: ServerConnection, take: OpenTake) -> None:
         with suppress(ConnectionClosed, OSError):
             files = await asyncio.to_thread(self._recorder.files, take.number)
-            for left, (name, path) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
-                part, more = 0, True
-                while more:
-                    data, more = await asyncio.to_thread(_part_of, path, part)
-                    header = TakeFileHeader(
-                        request=take.request, number=take.number, name=name, left=left, more=more
-                    )
-                    await page.send(_with_header(header, data))
-                    part += 1
+            try:
+                for left, (name, file) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
+                    more = True
+                    while more:
+                        data, more = await asyncio.to_thread(_part_of, file)
+                        header = TakeFileHeader(
+                            request=take.request, number=take.number, name=name, left=left, more=more
+                        )
+                        await page.send(_with_header(header, data))
+            finally:
+                for file in files.values():
+                    file.close()
 
     def _following(self) -> list[TakeArm]:
         arms: list[TakeArm] = []
