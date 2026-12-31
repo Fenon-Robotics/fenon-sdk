@@ -53,9 +53,9 @@ class WorkstationLimits:
     take_hz: int = 30
     picture_max_age_s: float = 0.2
     picture_uses: int = 5
-    sample_uses: int = 3
+    sample_uses: int = 5
     late_moments: int = 5
-    sample_max_age_s: float = 0.1
+    sample_max_age_s: float = 0.2
     camera_silence_s: float = 1.0
     camera_retry_s: float = 2.0
     camera_pause_s: float = 0.005

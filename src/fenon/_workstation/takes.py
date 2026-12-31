@@ -2,9 +2,8 @@
 
 A take is a folder on this computer: ``take.json``, ``signals.jsonl`` with one line per moment, and one MP4
 per camera with exactly one picture per line. A camera and an arm run on their own clocks, so a moment takes
-the latest reading of each: a picture at most a fifth of a second old and never the same one more than five
-times running, an arm's reading at most a tenth. When one can't keep that up, or this computer falls behind,
-the take ends there and says why.
+the latest reading of each: at most a fifth of a second old, and never the same one more than five times
+running. When one can't keep that up, or this computer falls behind, the take ends there and says why.
 
 Positions are motor ticks, and ``take.json`` keeps each arm's calibrated ranges, so they can be turned into
 angles later. Until the person has said whether it worked, a take waits in ``unanswered``; one left there by

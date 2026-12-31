@@ -19,8 +19,7 @@ five USB cameras. The follow rules are SO101-Studio's, made stricter:
   it waits for anything else, or names the ones it couldn't.
 
 A take has 30 moments a second. An arm and a camera run on their own clocks, so each moment takes the latest reading of
-each: a picture at most 0.2 s old and never the same one more than five times running, an arm's reading at most 0.1 s
-old. When one can't keep that up the take ends there and says why. Takes are folders in `~/Fenon/Takes/<project>`:
+each, at most 0.2 s old and never the same one more than five times running. When one can't keep that up the take ends there and says why. Takes are folders in `~/Fenon/Takes/<project>`:
 motor ticks with the arm's calibrated ranges, and one MP4 per camera.
 
 Why: training needs what the robot did, what it was told and what the cameras saw at the same moment. Holding, not
