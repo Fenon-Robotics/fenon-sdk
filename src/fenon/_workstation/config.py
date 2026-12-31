@@ -33,6 +33,15 @@ class WorkstationLimits:
     can_catch_up_s: float = 0.02
     can_pose_window_s: float = 0.05
     moved_degrees: float = 3.5
+    control_period_s: float = 1 / 30
+    leader_max_age_s: float = 0.2
+    line_up_ticks: int = 200
+    still_ticks: int = 20
+    follow_ticks_per_s: float = 1800.0
+    join_ticks_per_s: float = 120.0
+    join_s: float = 1.5
+    longest_step_s: float = 0.05
+    page_word_s: float = 2.0
 
 
 WORKSTATION_LIMITS = WorkstationLimits()

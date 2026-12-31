@@ -2,10 +2,11 @@
 
 It listens on 127.0.0.1 only. The browser names the page's origin, and only the Console the person signed in
 to is let in; a request without an origin is refused too. The program sends ``State`` about 15 times a
-second. The page may say three things: ``PlaceArm``, where an arm stands; ``ShowingArms``, which project's
-arms are on screen, which other open Console pages don't say; and ``CalibrateArm``, the person's next step in
-a calibration. A page names each attempt; no other page can steer it, and when the page goes away it is
-cancelled.
+second. The page may say five things: ``PlaceArm``, where an arm stands; ``ShowingArms``, which project's
+arms are on screen, which other open Console pages don't say; ``CalibrateArm``, the person's next step in a
+calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``LetGo``, to switch it off.
+A page names each attempt and each session; no other page can steer them. When the page goes away a
+calibration is cancelled, and a robot arm stops and holds. Any page may let an arm go.
 ``version`` changes when an older page could misread the messages.
 """
 
@@ -23,9 +24,10 @@ from websockets.typing import Origin
 
 from .calibration import Step
 from .config import WORKSTATION_LIMITS
+from .follow import FollowStep, HoldReason
 from .places import Place, Places
 from .ports import ArmKind
-from .rig import ArmReading, ArmStatus, CalibrationAction, Rig
+from .rig import ArmReading, ArmStatus, CalibrationAction, FollowProblem, PairReading, Rig
 
 LINK_VERSION = 1
 _REFUSED = 1008
@@ -54,6 +56,7 @@ class ArmState(BaseModel):
     calibration: CalibrationReport | None
     can_calibrate: bool
     unfinished: bool
+    motors_on: bool
 
 
 class State(BaseModel):
@@ -62,6 +65,7 @@ class State(BaseModel):
     computer: str
     project: str
     arms: list[ArmState]
+    pairs: list[PairReport]
 
 
 class PlaceArm(BaseModel):
@@ -79,6 +83,35 @@ class ShowingArms(BaseModel):
     project: str
 
 
+class PairReport(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    leader: str
+    follower: str
+    session: str
+    step: FollowStep | None
+    reason: HoldReason | None
+    apart: tuple[str, ...]
+    problem: FollowProblem | None
+
+
+class FollowArm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["follow_arm"]
+    leader: str
+    follower: str
+    session: str = Field(min_length=8, max_length=64)
+    action: Literal["start", "stay", "hold"]
+
+
+class LetGo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["let_go"]
+    arm: str
+
+
 class CalibrateArm(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -88,9 +121,21 @@ class CalibrateArm(BaseModel):
     action: CalibrationAction
 
 
-_PAGE_MESSAGE: TypeAdapter[PlaceArm | ShowingArms | CalibrateArm] = TypeAdapter(
-    Annotated[PlaceArm | ShowingArms | CalibrateArm, Field(discriminator="type")]
-)
+_PageMessage = PlaceArm | ShowingArms | CalibrateArm | FollowArm | LetGo
+_PAGE_MESSAGE: TypeAdapter[_PageMessage] = TypeAdapter(Annotated[_PageMessage, Field(discriminator="type")])
+
+
+def _pair(pair: PairReading) -> PairReport:
+    state = pair.state
+    return PairReport(
+        leader=pair.leader,
+        follower=pair.follower,
+        session=pair.session,
+        step=state and state.step,
+        reason=state and state.reason,
+        apart=state.apart if state else (),
+        problem=pair.problem,
+    )
 
 
 class ConsoleLink:
@@ -101,11 +146,15 @@ class ConsoleLink:
         self._project = project
         self._console = console
         self._attempts: dict[tuple[str, str], ServerConnection] = {}
+        self._sessions: dict[tuple[str, str, str], ServerConnection] = {}
         self.arms_shown = asyncio.Event()
 
     def state(self) -> State:
         return State(
-            computer=self._computer, project=self._project, arms=[self._arm(arm) for arm in self._rig.arms()]
+            computer=self._computer,
+            project=self._project,
+            arms=[self._arm(arm) for arm in self._rig.arms()],
+            pairs=[_pair(pair) for pair in self._rig.pairs()],
         )
 
     def _arm(self, arm: ArmReading) -> ArmState:
@@ -122,6 +171,7 @@ class ConsoleLink:
             calibration=arm.calibration and CalibrationReport.model_validate(arm.calibration),
             can_calibrate=arm.can_calibrate,
             unfinished=arm.unfinished,
+            motors_on=arm.motors_on,
         )
 
     @asynccontextmanager
@@ -154,6 +204,14 @@ class ConsoleLink:
                             self._attempts.setdefault(attempt, page)
                         if self._attempts.get(attempt) is page:
                             self._rig.calibrate(*attempt, request.action)
+                    elif isinstance(request, LetGo):
+                        self._rig.let_go(request.arm)
+                    elif isinstance(request, FollowArm):
+                        session = (request.leader, request.follower, request.session)
+                        if request.action == "start":
+                            self._sessions.setdefault(session, page)
+                        if self._sessions.get(session) is page:
+                            self._rig.follow(*session, request.action)
                     elif request.project == self._project:
                         self.arms_shown.set()
         finally:
@@ -161,6 +219,9 @@ class ConsoleLink:
             for attempt in [attempt for attempt, owner in self._attempts.items() if owner is page]:
                 self._rig.calibrate(*attempt, "cancel")
                 del self._attempts[attempt]
+            for session in [session for session, owner in self._sessions.items() if owner is page]:
+                self._rig.follow(*session, "leave")
+                del self._sessions[session]
 
     async def _place(self, request: PlaceArm) -> None:
         here = any(arm.id == request.arm for arm in self._rig.arms())

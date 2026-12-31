@@ -24,13 +24,13 @@ _SWAY_S = 4.0
 
 class PretendArm:
     _STORED: ClassVar[dict[int, int]] = {9: 2, 11: 2, 31: 2}
-    _LIVE: ClassVar[dict[int, int]] = {40: 1, 55: 1}
+    _LIVE: ClassVar[dict[int, int]] = {40: 1, 42: 2, 55: 1}
 
     def __init__(
         self, *, model: int = SO101_MODEL_NUMBER, monotonic: Callable[[], float] = time.monotonic
     ) -> None:
         self.model = model
-        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 40: 1, 55: 1}
+        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 33: 0, 40: 0, 42: 0, 55: 1}
         self.registers = {motor: dict(factory) for motor in SO101_JOINTS.values()}
         middle = TICKS_PER_TURN // 2
         self.gripper_range = (middle - _SWAY_TICKS, middle + _SWAY_TICKS)
@@ -65,6 +65,8 @@ class PretendArm:
         return (self._position(motor) - (offset if self.offset_works else -offset)) % TICKS_PER_TURN
 
     def _position(self, motor: int) -> int:
+        if self.registers[motor][40]:
+            return self.registers[motor][42]
         if self.positions is not None:
             return self.positions[motor]
         turn, phase = divmod(self._monotonic() / _SWAY_S, 1)
@@ -78,6 +80,9 @@ class PretendArm:
         motor, length, instruction, address, *values = body
         if header != b"\xff\xff" or length != len(values) + 3 or received != checksum(body):
             raise ValueError("A damaged packet.")
+        if motor == 0xFE and instruction == 0x83:
+            self._keep_together(address, values)
+            return len(data)
         if instruction not in (0x02, 0x03):
             raise ValueError("Only READ and WRITE packets may reach an arm.")
         if motor in SO101_JOINTS.values() and motor not in self.silent:
@@ -109,6 +114,13 @@ class PretendArm:
         value = int.from_bytes(values, "little")
         self.registers[motor][address] = value
         self.written.append((motor, address, value))
+
+    def _keep_together(self, address: int, values: list[int]) -> None:
+        size, *rest = values
+        for at in range(0, len(rest), size + 1):
+            motor, *value = rest[at : at + size + 1]
+            if motor not in self.silent:
+                self._keep(motor, address, bytes(value))
 
     def read(self, size: int = 1, /) -> bytes:
         reply, self._reply = self._reply[:size], self._reply[size:]

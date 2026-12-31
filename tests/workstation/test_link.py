@@ -12,7 +12,7 @@ from websockets.typing import Origin
 
 from fenon._workstation.link import ConsoleLink
 from fenon._workstation.places import Place, Places
-from fenon._workstation.rig import ArmReading, Rig
+from fenon._workstation.rig import ArmReading, PairReading, Rig
 
 CONSOLE = "https://console.fenon.ai"
 JOINTS: dict[str, float] = {"shoulder_pan": 2048}
@@ -28,6 +28,9 @@ class StillRig(Rig):
             ArmReading("A1", "/dev/a", "ready", joints=JOINTS, gripper_range=(2020, 3520), moved=True),
             ArmReading("B2", "/dev/b", "busy", used_by="python3.12"),
         ]
+
+    def pairs(self) -> list[PairReading]:
+        return []
 
 
 def talk(places: Path, page: Callable[[int], Awaitable[None]]) -> None:
@@ -73,6 +76,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "calibration": None,
                     "can_calibrate": False,
                     "unfinished": False,
+                    "motors_on": False,
                 },
                 {
                     "id": "B2",
@@ -87,8 +91,10 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "calibration": None,
                     "can_calibrate": False,
                     "unfinished": False,
+                    "motors_on": False,
                 },
             ],
+            "pairs": [],
         }
 
     talk(tmp_path / "workstation.json", page)
@@ -201,6 +207,45 @@ def test_an_unreadable_file_counts_as_empty(tmp_path: Path):
     assert places.of("A1") is None
     places.put("A1", LEFT_LEADER)
     assert Places(path).of("A1") == LEFT_LEADER
+
+
+class FollowingRig(StillRig):
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, ...]] = []
+
+    def follow(self, leader: str, follower: str, session: str, action: str) -> None:
+        self.asked.append((leader, follower, session, action))
+
+    def let_go(self, arm: str) -> None:
+        self.asked.append(("let_go", arm))
+
+
+def test_only_the_page_that_started_a_session_keeps_it_going_but_any_page_can_let_go(tmp_path: Path):
+    rig = FollowingRig()
+
+    async def ask(page: ClientConnection, session: str, action: str) -> None:
+        request = {"type": "follow_arm", "leader": "A1", "follower": "B2", "session": session}
+        await page.send(json.dumps({**request, "action": action}))
+        await asyncio.sleep(0.05)
+
+    async def run() -> None:
+        link = ConsoleLink(rig, Places(tmp_path / "w.json"), computer="b", project="p", console=CONSOLE)
+        async with link.open(0) as port, console(port) as other:
+            async with console(port) as page:
+                await ask(page, "session-mine", "start")
+                await ask(other, "session-mine", "stay")
+                await ask(page, "session-mine", "stay")
+            await asyncio.sleep(0.1)
+            await other.send(json.dumps({"type": "let_go", "arm": "B2"}))
+            await asyncio.sleep(0.05)
+            assert rig.asked == [
+                ("A1", "B2", "session-mine", "start"),
+                ("A1", "B2", "session-mine", "stay"),
+                ("A1", "B2", "session-mine", "leave"),
+                ("let_go", "B2"),
+            ]
+
+    asyncio.run(run())
 
 
 class CalibratingRig(StillRig):

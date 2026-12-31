@@ -16,6 +16,11 @@ the board in between: it can leave, come back as another reader, or go silent. O
 steer it. Cancelling takes effect at once, before the next motor is switched off and before anything still
 queued, until saving has begun; then the save runs to its end, and ``close`` waits for it.
 
+A robot arm copies the arm a person holds on its own thread too (``follow.py``), from the other arm's latest
+reading. ``_pairs`` holds each such pair from the page's ``start``; it has to hear ``stay`` often or the
+robot arm stops and holds. ``let_go`` switches a robot arm's motors off whatever else is going on, and is
+tried again until the motors agree. Arms this program switched on are switched off when it ends.
+
 An arm whose save never finished, in this run or an earlier one, is ``unfinished`` until it's calibrated
 again. That comes from the records on disk, so it shows with the arm unplugged too. A record whose
 board can't be told for certain is shown on its own. The record a save has just made isn't a warning yet.
@@ -36,12 +41,25 @@ from typing import Literal
 from .calibration import ENDED, Calibration, CalibrationState, arm_named, unfinished_arms
 from .can import BoardDownError, CanBoards, NoCanBoards
 from .config import WORKSTATION_LIMITS
+from .follow import (
+    Follower,
+    FollowState,
+    LeaderSample,
+    NotCalibratedError,
+    calibrated_ranges,
+    is_on,
+    switch_off,
+)
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, MotorBus, MotorSilentError
 from .piper import PiperBus, PiperPose
 from .ports import ArmKind, Board, BoardBusyError, BoardForbiddenError, Boards, PresentBoards
 
 CalibrationAction = Literal["start", "set_middle", "save", "cancel"]
+FollowAction = Literal["start", "stay", "hold", "leave"]
 ArmStatus = Literal["looking", "ready", "silent", "busy", "forbidden", "unsupported", "down"]
+
+
+FollowProblem = Literal["not_calibrated", "arm_lost", "leader_stiff"]
 
 
 @dataclass(frozen=True)
@@ -59,6 +77,23 @@ class ArmReading:
     can_calibrate: bool = False
     unfinished: bool = False
     good_until: float | None = None
+    motors_on: bool = False
+
+
+@dataclass(frozen=True)
+class PairReading:
+    leader: str
+    follower: str
+    session: str
+    state: FollowState | None
+    problem: FollowProblem | None = None
+
+
+@dataclass(frozen=True)
+class PairSample:
+    at: float
+    joints: dict[str, int]
+    goals: dict[str, int]
 
 
 @dataclass
@@ -74,6 +109,27 @@ class _Attempt:
     @property
     def explains_record(self) -> bool:
         return self.made_record and not self.ended
+
+
+@dataclass
+class _Pair:
+    session: str
+    leader: str
+    follower: str
+    heard_at: float
+    held: Event = field(default_factory=Event)
+    left: Event = field(default_factory=Event)
+    ended: Event = field(default_factory=Event)
+    leader_is_free: Event = field(default_factory=Event)
+    leader_gripper: tuple[int, int] = (0, 1)
+    lead: LeaderSample | None = None
+    sample: PairSample | None = None
+    state: FollowState | None = None
+    problem: FollowProblem | None = None
+
+    @property
+    def is_over(self) -> bool:
+        return self.problem is not None or (self.state is not None and self.state.step == "holding")
 
 
 @dataclass
@@ -93,6 +149,7 @@ class _Reader:
     stop: Event = field(default_factory=Event)
     thread: Thread | None = None
     attempt: _Attempt | None = None
+    let_go: Event = field(default_factory=Event)
 
 
 class Rig:
@@ -111,6 +168,8 @@ class Rig:
         self._readers: dict[str, _Reader] = {}
         self._leaving: list[_Reader] = []
         self._attempts: dict[str, _Attempt] = {}
+        self._pairs: list[_Pair] = []
+        self._switched_on: set[str] = set()
         self._unfinished: set[str] = set()
         self._lock = Lock()
         self._scan = Lock()
@@ -169,7 +228,8 @@ class Rig:
             current = self._attempts.get(arm)
             if action == "start":
                 fits = [reader for reader in self._readers.values() if reader.board.id == arm]
-                if current is None and len(fits) == 1 and fits[0].reading.can_calibrate:
+                is_free = not any(arm in (pair.leader, pair.follower) for pair in self._pairs)
+                if current is None and is_free and len(fits) == 1 and fits[0].reading.can_calibrate:
                     self._attempts[arm] = fits[0].attempt = _Attempt(attempt)
             elif current is not None and current.id == attempt:
                 if action != "cancel":
@@ -178,6 +238,52 @@ class Rig:
                     del self._attempts[arm]
                 else:
                     current.cancelled.set()
+
+    def follow(self, leader: str, follower: str, session: str, action: FollowAction) -> None:
+        with self._lock:
+            pair = next((pair for pair in self._pairs if pair.follower == follower), None)
+            if action == "start":
+                if pair is not None and pair.session != session and pair.is_over:
+                    pair.ended.set()
+                    self._pairs.remove(pair)
+                    pair = None
+                busy = {arm for other in self._pairs for arm in (other.leader, other.follower)}
+                if (
+                    pair is None
+                    and leader != follower
+                    and not (busy | set(self._attempts)) & {leader, follower}
+                ):
+                    pair = _Pair(session, leader, follower, self._monotonic())
+                    if self._unfinished_ids() & {leader, follower}:
+                        pair.problem = "not_calibrated"
+                    self._pairs.append(pair)
+            elif pair is not None and pair.session == session:
+                if action == "stay":
+                    pair.heard_at = self._monotonic()
+                elif action == "hold":
+                    pair.held.set()
+                else:
+                    pair.left.set()
+
+    def let_go(self, arm: str) -> None:
+        with self._lock:
+            for reader in self._readers.values():
+                if reader.board.id == arm:
+                    reader.let_go.set()
+            for pair in [pair for pair in self._pairs if arm in (pair.leader, pair.follower)]:
+                pair.ended.set()
+                self._pairs.remove(pair)
+
+    def pairs(self) -> list[PairReading]:
+        with self._lock:
+            return [
+                PairReading(pair.leader, pair.follower, pair.session, pair.state, pair.problem)
+                for pair in self._pairs
+            ]
+
+    def sample(self, follower: str) -> PairSample | None:
+        with self._lock:
+            return next((pair.sample for pair in self._pairs if pair.follower == follower), None)
 
     def _end_attempt(self, reader: _Reader) -> None:
         self._look_for_unfinished()
@@ -303,6 +409,9 @@ class Rig:
         except OSError:
             self._report(reader, waiting)
         finally:
+            if reader.board.id in self._switched_on and self._stop.is_set():
+                with suppress(OSError):
+                    switch_off(bus)
             bus.close()
 
     def _read_arm(self, reader: _Reader, bus: MotorBus) -> None:
@@ -312,20 +421,110 @@ class Rig:
             self._report(reader, replace(ready, status="unsupported", motor_models=models))
             return
         ready = replace(ready, can_calibrate=reader.board.can_be_calibrated)
-        ready = replace(ready, gripper_range=bus.measured_range(SO101_JOINTS["gripper"]))
+        ready = replace(
+            ready, gripper_range=bus.measured_range(SO101_JOINTS["gripper"]), motors_on=is_on(bus)
+        )
         history: deque[tuple[float, dict[str, int]]] = deque()
         while not reader.stop.is_set():
             if reader.attempt is not None:
                 self._calibrate(reader, bus, ready, reader.attempt)
-                ready = replace(ready, gripper_range=bus.measured_range(SO101_JOINTS["gripper"]))
+                ready = replace(
+                    ready, gripper_range=bus.measured_range(SO101_JOINTS["gripper"]), motors_on=False
+                )
                 history.clear()
+            if reader.let_go.is_set():
+                if switch_off(bus):
+                    reader.let_go.clear()
+                    self._switched_on.discard(reader.board.id)
+                ready = replace(ready, motors_on=reader.let_go.is_set())
+            pair = self._pair_with(reader.board.id)
+            if pair is not None and pair.follower == reader.board.id and not pair.is_over:
+                self._copy(reader, bus, ready, pair)
+                ready = replace(ready, motors_on=is_on(bus))
+                history.clear()
+                continue
+            began = self._monotonic()
             joints = {name: bus.position(motor) for name, motor in SO101_JOINTS.items()}
+            if pair is not None and pair.leader == reader.board.id and not pair.is_over:
+                self._lead(bus, pair, began, joints)
             now = self._monotonic()
             history.append((now, joints))
             while now - history[0][0] > WORKSTATION_LIMITS.moved_window_s:
                 history.popleft()
             self._report(reader, replace(ready, joints=joints, moved=_moved([seen for _, seen in history])))
-            reader.stop.wait(WORKSTATION_LIMITS.read_period_s)
+            if pair is None:
+                reader.stop.wait(WORKSTATION_LIMITS.read_period_s)
+            else:
+                self._wait_for_next(reader, began)
+
+    def _wait_for_next(self, reader: _Reader, began: float) -> None:
+        reader.stop.wait(max(0.0, began + WORKSTATION_LIMITS.control_period_s - self._monotonic()))
+
+    def _pair_with(self, arm: str) -> _Pair | None:
+        with self._lock:
+            return next((pair for pair in self._pairs if arm in (pair.leader, pair.follower)), None)
+
+    def _lead(self, bus: MotorBus, pair: _Pair, at: float, joints: dict[str, int]) -> None:
+        if not pair.leader_is_free.is_set():
+            try:
+                pair.leader_gripper = calibrated_ranges(bus)["gripper"]
+            except NotCalibratedError:
+                pair.problem = "not_calibrated"
+                return
+            if not switch_off(bus):
+                pair.problem = "leader_stiff"
+                return
+            pair.leader_is_free.set()
+        with self._lock:
+            pair.lead = LeaderSample(at, joints, pair.leader_gripper)
+
+    def _copy(self, reader: _Reader, bus: MotorBus, ready: ArmReading, pair: _Pair) -> None:
+        def is_heard() -> bool:
+            with self._lock:
+                since = self._monotonic() - pair.heard_at
+            return since <= WORKSTATION_LIMITS.page_word_s and not pair.left.is_set()
+
+        def is_wanted() -> bool:
+            return not any(event.is_set() for event in (pair.ended, reader.let_go, reader.stop))
+
+        def may_move() -> bool:
+            return is_wanted() and not pair.held.is_set() and is_heard()
+
+        try:
+            follower = Follower(bus)
+            while is_wanted():
+                began = self._monotonic()
+                joints = {name: bus.position(motor) for name, motor in SO101_JOINTS.items()}
+                with self._lock:
+                    lead = pair.lead
+                follower.step(self._monotonic(), joints, lead, may_move)
+                state = follower.state
+                if state.reason == "page_gone" and pair.held.is_set():
+                    state = replace(state, reason="asked")
+                is_moving = state.step in ("joining", "following")
+                if is_moving:
+                    self._switched_on.add(reader.board.id)
+                with self._lock:
+                    pair.state = state
+                    pair.sample = PairSample(began, joints, dict(follower.goals)) if is_moving else None
+                self._report(reader, replace(ready, joints=joints, motors_on=is_moving or ready.motors_on))
+                if state.step == "holding":
+                    return
+                if state.step == "lining_up" and (pair.held.is_set() or not is_heard()):
+                    self._drop(pair)
+                    return
+                self._wait_for_next(reader, began)
+        except NotCalibratedError:
+            pair.problem = "not_calibrated"
+        except (MotorSilentError, OSError):
+            with self._lock:
+                pair.problem, pair.sample = "arm_lost", None
+            raise
+
+    def _drop(self, pair: _Pair) -> None:
+        with self._lock:
+            if pair in self._pairs:
+                self._pairs.remove(pair)
 
     def _calibrate(self, reader: _Reader, bus: MotorBus, ready: ArmReading, attempt: _Attempt) -> None:
         def is_wanted() -> bool:

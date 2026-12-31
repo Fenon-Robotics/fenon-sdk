@@ -1,0 +1,207 @@
+"""Two arms on their own threads: who may start a pair, what ends it, and that letting go always works."""
+
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+
+from fenon._workstation import follow as follow_module
+from fenon._workstation import rig as rig_module
+from fenon._workstation.config import WorkstationLimits
+from fenon._workstation.motors import SO101_JOINTS, BoardLink
+from fenon._workstation.ports import Board
+from fenon._workstation.pretend import PretendArm
+from fenon._workstation.rig import ArmReading, PairReading, Rig
+
+HAND = Board("HAND", "/dev/hand", "HAND")
+ROBOT = Board("ROBOT", "/dev/robot", "ROBOT")
+STILL = dict.fromkeys(SO101_JOINTS.values(), 2048)
+
+
+class Bench:
+    def __init__(self) -> None:
+        self.arms = {HAND: self.arm(), ROBOT: self.arm()}
+
+    def arm(self) -> PretendArm:
+        arm = PretendArm()
+        for motor in SO101_JOINTS.values():
+            arm.registers[motor].update({9: 800, 11: 3300})
+        arm.positions = dict(STILL)
+        return arm
+
+    def present(self) -> list[Board]:
+        return list(self.arms)
+
+    def open(self, board: Board) -> BoardLink:
+        if board not in self.arms:
+            raise OSError("unplugged")
+        return self.arms[board]
+
+    @property
+    def hand(self) -> PretendArm:
+        return self.arms[HAND]
+
+    @property
+    def robot(self) -> PretendArm:
+        return self.arms[ROBOT]
+
+
+def is_on(arm: PretendArm) -> bool:
+    return any(arm.registers[motor][40] for motor in SO101_JOINTS.values())
+
+
+@pytest.fixture
+def bench(monkeypatch: pytest.MonkeyPatch) -> Bench:
+    quick = WorkstationLimits(
+        search_period_s=0.01, read_period_s=0.002, control_period_s=0.004, join_s=0.05, page_word_s=0.4
+    )
+    monkeypatch.setattr(rig_module, "WORKSTATION_LIMITS", quick)
+    monkeypatch.setattr(follow_module, "WORKSTATION_LIMITS", quick)
+    return Bench()
+
+
+@pytest.fixture
+def rig(bench: Bench, tmp_path: Path) -> Iterator[Rig]:
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+    until(rig, lambda: [arm.status for arm in rig.arms()] == ["ready", "ready"])
+    yield rig
+    rig.close()
+
+
+def until(rig: Rig, wanted: Callable[[], bool], *, stay: str | None = None) -> None:
+    ends = time.monotonic() + 5
+    while time.monotonic() < ends:
+        if stay:
+            rig.follow("HAND", "ROBOT", stay, "stay")
+        if wanted():
+            return
+        time.sleep(0.002)
+    pytest.fail(f"Never happened. Last seen: {rig.pairs()} {rig.arms()}")
+
+
+def pair(rig: Rig) -> PairReading:
+    [found] = rig.pairs()
+    return found
+
+
+def step(rig: Rig) -> str | None:
+    return next((found.state.step for found in rig.pairs() if found.state), None)
+
+
+def robot(rig: Rig) -> ArmReading:
+    return next(arm for arm in rig.arms() if arm.id == "ROBOT")
+
+
+def join(rig: Rig, session: str = "one") -> None:
+    rig.follow("HAND", "ROBOT", session, "start")
+    until(rig, lambda: step(rig) == "following", stay=session)
+
+
+def test_the_robot_arm_copies_the_hand_and_reports_what_it_was_told(bench: Bench, rig: Rig):
+    bench.hand.registers[2][40] = 1
+    join(rig)
+    assert not is_on(bench.hand)
+    bench.hand.positions = {**STILL, 1: 2400}
+    until(rig, lambda: bench.robot.registers[1][42] == 2400, stay="one")
+    until(rig, lambda: (robot(rig).joints or {}).get("shoulder_pan") == 2400, stay="one")
+    sample = rig.sample("ROBOT")
+    assert sample is not None
+    assert sample.goals["shoulder_pan"] == 2400
+    assert robot(rig).motors_on
+
+
+def test_a_quiet_page_makes_it_hold_and_a_new_session_joins_again(bench: Bench, rig: Rig):
+    join(rig)
+    until(rig, lambda: step(rig) == "holding")
+    found = pair(rig)
+    assert found.state is not None
+    assert found.state.reason == "page_gone"
+    assert is_on(bench.robot)
+    rig.follow("HAND", "ROBOT", "one", "stay")
+    time.sleep(0.05)
+    assert step(rig) == "holding"
+    join(rig, "two")
+
+
+def test_a_page_that_leaves_or_asks_makes_it_hold_at_once(bench: Bench, rig: Rig):
+    for session, action, reason in (("one", "leave", "page_gone"), ("two", "hold", "asked")):
+        join(rig, session)
+        rig.follow("HAND", "ROBOT", session, "hold" if action == "hold" else "leave")
+        until(rig, lambda: step(rig) == "holding", stay=session)
+        found = pair(rig)
+        assert found.state is not None
+        assert found.state.reason == reason
+        assert is_on(bench.robot)
+
+
+def test_leaving_before_it_joined_ends_the_session_with_the_motors_off(bench: Bench, rig: Rig):
+    bench.hand.positions = {**STILL, 1: 2600}
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: step(rig) == "lining_up", stay="one")
+    rig.follow("HAND", "ROBOT", "one", "leave")
+    until(rig, lambda: rig.pairs() == [])
+    assert not is_on(bench.robot)
+
+
+def test_an_unplugged_hand_makes_it_hold(bench: Bench, rig: Rig):
+    join(rig)
+    bench.hand.unplugged = True
+    until(rig, lambda: step(rig) == "holding", stay="one")
+    found = pair(rig)
+    assert found.state is not None
+    assert found.state.reason == "leader_lost"
+
+
+def test_letting_go_works_at_any_moment(bench: Bench, rig: Rig):
+    join(rig)
+    rig.let_go("ROBOT")
+    until(rig, lambda: not is_on(bench.robot) and not robot(rig).motors_on)
+    assert rig.pairs() == []
+
+
+def test_letting_go_of_an_arm_that_stopped_answering_happens_once_it_is_back(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.silent = {3}
+    until(rig, lambda: pair(rig).problem == "arm_lost", stay="one")
+    rig.let_go("ROBOT")
+    bench.robot.silent = set()
+    until(rig, lambda: not is_on(bench.robot))
+
+
+def test_an_arm_left_on_can_be_let_go_without_a_session(bench: Bench, rig: Rig):
+    bench.robot.registers[4][40] = 1
+    rig.let_go("ROBOT")
+    until(rig, lambda: not is_on(bench.robot))
+
+
+def test_an_uncalibrated_arm_never_starts(bench: Bench, rig: Rig):
+    bench.robot.registers[2].update({9: 0, 11: 4095})
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: bool(rig.pairs()) and pair(rig).problem == "not_calibrated", stay="one")
+    assert not is_on(bench.robot)
+
+
+def test_an_arm_cannot_be_calibrated_while_it_follows(bench: Bench, rig: Rig):
+    join(rig)
+    for arm in ("HAND", "ROBOT"):
+        rig.calibrate(arm, "attempt", "start")
+    until(rig, lambda: step(rig) == "following", stay="one")
+    assert all(arm.calibration is None for arm in rig.arms())
+
+
+def test_ending_the_program_switches_the_robot_arm_off(bench: Bench, rig: Rig):
+    join(rig)
+    rig.close()
+    assert not is_on(bench.robot)
+
+
+def test_an_arm_plugged_back_in_is_still_switched_off_at_the_end(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(ROBOT)
+    until(rig, lambda: all(found.id != "ROBOT" for found in rig.arms()))
+    bench.arms[ROBOT] = arm
+    until(rig, lambda: any(found.id == "ROBOT" and found.motors_on for found in rig.arms()))
+    rig.close()
+    assert not is_on(arm)

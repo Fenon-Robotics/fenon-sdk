@@ -1,0 +1,209 @@
+"""A robot arm copying the arm in hand: lining up, its speed, what stops it, and that it never jumps."""
+
+from collections.abc import Callable
+
+import pytest
+
+from fenon._workstation.config import WORKSTATION_LIMITS
+from fenon._workstation.follow import Follower, LeaderSample, NotCalibratedError, switch_off
+from fenon._workstation.motors import SO101_JOINTS, MotorBus, MotorSilentError
+from fenon._workstation.pretend import PretendArm
+
+MIDDLE = dict.fromkeys(SO101_JOINTS, 2048)
+PERIOD = 1 / 30
+
+
+def arm_at(**joints: int) -> PretendArm:
+    arm = PretendArm()
+    for motor in SO101_JOINTS.values():
+        arm.registers[motor].update({9: 800, 11: 3300})
+    arm.registers[SO101_JOINTS["wrist_roll"]].update({9: 0, 11: 4095})
+    arm.gripper_range = (2000, 3000)
+    arm.positions = {
+        motor: {**MIDDLE, "gripper": 2500, **joints}[name] for name, motor in SO101_JOINTS.items()
+    }
+    return arm
+
+
+def goals(arm: PretendArm) -> dict[str, int]:
+    return {name: arm.registers[motor][42] for name, motor in SO101_JOINTS.items()}
+
+
+def powered(arm: PretendArm) -> set[int]:
+    return {motor for motor in SO101_JOINTS.values() if arm.registers[motor][40]}
+
+
+class Pair:
+    def __init__(self, arm: PretendArm) -> None:
+        self.arm = arm
+        self.bus = MotorBus(arm)
+        self.follower = Follower(self.bus)
+        self.now = 100.0
+        self.may_move: Callable[[], bool] = lambda: True
+
+    def step(self, *, age: float = 0.0, **hand: int) -> None:
+        self.now += PERIOD
+        joints = {name: self.bus.position(motor) for name, motor in SO101_JOINTS.items()}
+        lead = LeaderSample(self.now - age, {**MIDDLE, **hand}, (1000, 3096))
+        self.follower.step(self.now, joints, lead, self.may_move)
+
+    def join(self) -> None:
+        self.step()
+        assert self.follower.state.step == "joining"
+        for _ in range(60):
+            self.step()
+        assert self.follower.state.step == "following"
+
+
+def test_nothing_is_written_until_every_joint_is_lined_up():
+    pair = Pair(arm_at(elbow_flex=2048 + 201))
+    pair.step()
+    assert pair.follower.state.step == "lining_up"
+    assert pair.follower.state.apart == ("elbow_flex",)
+    assert pair.arm.written == []
+    pair.step(elbow_flex=2100)
+    assert pair.follower.state.step == "joining"
+
+
+def test_switching_on_holds_the_pose_it_was_in():
+    pair = Pair(arm_at(elbow_flex=2200, shoulder_pan=1900))
+    pair.step()
+    assert goals(pair.arm) == {**MIDDLE, "gripper": 2500, "elbow_flex": 2200, "shoulder_pan": 1900}
+    assert powered(pair.arm) == set(SO101_JOINTS.values())
+    first_power = next(at for at, (_, address, _) in enumerate(pair.arm.written) if address == 40)
+    assert {motor for motor, address, _ in pair.arm.written[:first_power] if address == 42} == powered(
+        pair.arm
+    )
+
+
+def test_it_joins_slowly_and_never_faster_than_the_limit():
+    pair = Pair(arm_at())
+    pair.join()
+    slowest = WORKSTATION_LIMITS.join_ticks_per_s * PERIOD
+    fastest = WORKSTATION_LIMITS.follow_ticks_per_s * PERIOD
+    before = goals(pair.arm)["shoulder_pan"]
+    pair.step(shoulder_pan=3000)
+    assert goals(pair.arm)["shoulder_pan"] - before == round(fastest)
+    fresh = Pair(arm_at(shoulder_pan=2200))
+    fresh.step()
+    fresh.step()
+    assert 0 < 2200 - goals(fresh.arm)["shoulder_pan"] <= round(slowest) + 2
+
+
+def test_a_late_step_moves_no_further_than_the_longest_one():
+    pair = Pair(arm_at())
+    pair.join()
+    pair.now += 3
+    pair.step(shoulder_pan=3000)
+    longest = WORKSTATION_LIMITS.follow_ticks_per_s * WORKSTATION_LIMITS.longest_step_s
+    assert goals(pair.arm)["shoulder_pan"] == 2048 + round(longest)
+
+
+def test_goals_stay_inside_the_calibrated_range():
+    pair = Pair(arm_at())
+    pair.join()
+    for _ in range(80):
+        pair.step(shoulder_pan=4000, elbow_flex=100)
+    assert (goals(pair.arm)["shoulder_pan"], goals(pair.arm)["elbow_flex"]) == (3300, 800)
+
+
+def test_the_grippers_are_matched_by_how_far_each_is_open():
+    pair = Pair(arm_at())
+    pair.join()
+    for _ in range(80):
+        pair.step(gripper=3096)
+    assert goals(pair.arm)["gripper"] == 3000
+    for _ in range(80):
+        pair.step(gripper=1000)
+    assert goals(pair.arm)["gripper"] == 2000
+
+
+def test_a_wrist_turned_past_zero_waits_at_its_end():
+    pair = Pair(arm_at(wrist_roll=4000))
+    pair.step(wrist_roll=4000)
+    for _ in range(60):
+        pair.step(wrist_roll=4000)
+    for at in (4080, 60, 300):
+        pair.step(wrist_roll=at)
+    for _ in range(80):
+        pair.step(wrist_roll=300)
+    assert goals(pair.arm)["wrist_roll"] == 4095
+    for at in (60, 4080, 3900):
+        pair.step(wrist_roll=at)
+    for _ in range(80):
+        pair.step(wrist_roll=3900)
+    assert goals(pair.arm)["wrist_roll"] == 3900
+
+
+@pytest.mark.parametrize("reason", ["page_gone", "leader_lost"])
+def test_it_stops_and_holds_and_never_starts_again_by_itself(reason: str):
+    pair = Pair(arm_at())
+    pair.join()
+    held = goals(pair.arm)
+    if reason == "page_gone":
+        pair.may_move = lambda: False
+        pair.step(shoulder_pan=2600)
+        pair.may_move = lambda: True
+    else:
+        pair.step(shoulder_pan=2600, age=WORKSTATION_LIMITS.leader_max_age_s + 0.01)
+    assert (pair.follower.state.step, pair.follower.state.reason) == ("holding", reason)
+    pair.step(shoulder_pan=2600)
+    assert goals(pair.arm) == held
+    assert powered(pair.arm) == set(SO101_JOINTS.values())
+    assert pair.follower.let_go()
+    assert powered(pair.arm) == set()
+
+
+def test_an_arm_outside_its_range_is_not_switched_on():
+    pair = Pair(arm_at(shoulder_lift=770))
+    pair.step(shoulder_lift=800)
+    assert pair.follower.state.apart == ("shoulder_lift",)
+    assert pair.arm.written == []
+
+
+def test_a_stop_halfway_through_switching_on_leaves_every_motor_off():
+    pair = Pair(arm_at())
+    pair.may_move = lambda: len(powered(pair.arm)) < 3
+    pair.step()
+    assert pair.follower.state.step == "lining_up"
+    assert powered(pair.arm) == set()
+
+
+def test_a_motor_lost_while_switching_on_leaves_the_others_off():
+    pair = Pair(arm_at())
+
+    def lose(motor: int, address: int) -> None:
+        if motor == 4 and address == 40 and not pair.arm.silent:
+            pair.arm.silent = {4}
+
+    pair.arm.before_write = lose
+    with pytest.raises(MotorSilentError):
+        pair.step()
+    assert powered(pair.arm) == set()
+
+
+def test_a_motor_with_a_fault_is_never_switched_on_but_can_be_switched_off():
+    arm = arm_at()
+    pair = Pair(arm)
+    arm.write_fault = 32
+    with pytest.raises(MotorSilentError):
+        pair.step()
+    assert powered(arm) == set()
+    arm.registers[2][40] = 1
+    arm.fault = 32
+    assert switch_off(MotorBus(arm))
+    assert powered(arm) == set()
+
+
+def test_an_arm_that_was_never_calibrated_cannot_follow():
+    arm = arm_at()
+    arm.registers[3].update({9: 0, 11: 4095})
+    with pytest.raises(NotCalibratedError):
+        Follower(MotorBus(arm))
+
+
+def test_a_motor_in_another_mode_cannot_follow():
+    arm = arm_at()
+    arm.registers[1][33] = 1
+    with pytest.raises(NotCalibratedError):
+        Follower(MotorBus(arm))
