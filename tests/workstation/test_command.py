@@ -297,7 +297,7 @@ def test_a_take_from_placing_the_arms_to_opening_its_files(tmp_path: Path):
             await tell("answer_take", number=1, worked=True)
             await until(lambda state: bool(takes))
             assert takes[0]["worked"] is True
-            await tell("open_take", number=1)
+            await tell("open_take", number=1, request="request-1")
             await until(lambda state: len(files) == 2)
             await tell("let_go", arm="PRETEND-2")
             await until(lambda state: not state["pairs"] and not state["arms"][1]["motors_on"])

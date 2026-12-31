@@ -35,6 +35,7 @@ from .video import Movie
 TakeProblem = Literal["arm", "camera", "computer", "disk", "too_long"]
 RecorderStep = Literal["idle", "recording", "check"]
 _UNANSWERED = "unanswered"
+_DELETED = "deleted-"
 
 
 class TakeArm(BaseModel):
@@ -63,6 +64,7 @@ class RecorderState:
     number: int | None = None
     seconds: float = 0.0
     problem: TakeProblem | None = None
+    taken: Take | None = None
 
 
 class Bench(Protocol):
@@ -93,7 +95,8 @@ class Recorder:
 
     def start(self) -> None:
         with self._disk:
-            shutil.rmtree(self._folder / _UNANSWERED, ignore_errors=True)
+            for left in (self._folder / _UNANSWERED, *self._folder.glob(f"{_DELETED}*")):
+                shutil.rmtree(left, ignore_errors=True)
             takes = {take.number: take for take in self._kept()}
         with self._lock:
             self._takes = takes
@@ -169,7 +172,10 @@ class Recorder:
             with self._lock:
                 if number not in self._takes:
                     return
-            shutil.rmtree(self._place(number), ignore_errors=True)
+            leaving = self._folder / f"{_DELETED}{number:03}"
+            shutil.rmtree(leaving, ignore_errors=True)
+            os.replace(self._place(number), leaving)
+            shutil.rmtree(leaving, ignore_errors=True)
             with self._lock:
                 self._takes = {at: take for at, take in self._takes.items() if at != number}
                 self._changes += 1
@@ -210,7 +216,7 @@ class Recorder:
         except (OSError, ValueError):
             take.frames, take.problem = 0, "disk"
         with self._lock:
-            self._state = RecorderState("check", take.number, take.frames / take.hz, take.problem)
+            self._state = RecorderState("check", take.number, take.frames / take.hz, take.problem, take)
 
     def _write_moments(self, take: Take, folder: Path) -> tuple[int, TakeProblem | None]:
         videos: dict[CameraView, Movie] = {}

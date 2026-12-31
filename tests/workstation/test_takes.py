@@ -292,6 +292,27 @@ def test_takes_are_found_again_and_an_unanswered_one_is_not(
     assert again.files(1) == {}
 
 
+def test_a_take_that_could_not_be_deleted_stays_in_the_list(
+    recorder: Recorder, cameras: Cameras, monkeypatch: pytest.MonkeyPatch
+):
+    record(recorder, cameras, 0.1)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    taken = recorder.state.taken
+    assert taken is not None
+    assert taken.cameras == ["scene", "wrist"]
+    recorder.answer(1, True)
+
+    def refuse(*_: object) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr("os.replace", refuse)
+    with pytest.raises(PermissionError):
+        recorder.delete(1)
+    assert [take.number for take in recorder.takes[1]] == [1]
+    assert recorder.files(1)
+
+
 def test_only_the_take_on_screen_can_be_answered(recorder: Recorder, cameras: Cameras):
     record(recorder, cameras, 0.1)
     recorder.answer(1, True)

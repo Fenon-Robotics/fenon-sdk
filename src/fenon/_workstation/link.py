@@ -12,7 +12,8 @@ page names each attempt and each session; no other page can steer them. When the
 calibration is cancelled, and a robot arm stops and holds. Any page may let an arm go.
 
 Whatever touches the disk waits in a queue of its own for each page, so ``LetGo`` and ``FollowArm`` never
-wait behind it. A take's files are sent in parts.
+wait behind it. An arm that is copying, or being copied, keeps its place until that has ended. A take's
+files are sent in parts, under the name the page gave its request.
 
 ``version`` changes when an older page could misread the messages.
 """
@@ -125,6 +126,7 @@ class RecorderReport(BaseModel):
     number: int | None
     seconds: float
     problem: TakeProblem | None
+    taken: Take | None
 
 
 class FollowArm(BaseModel):
@@ -185,6 +187,7 @@ class OpenTake(BaseModel):
 
     type: Literal["open_take"]
     number: int
+    request: str = Field(min_length=8, max_length=64)
 
 
 class TakeList(BaseModel):
@@ -199,6 +202,7 @@ class PictureHeader(BaseModel):
 
 class TakeFileHeader(BaseModel):
     type: Literal["take_file"] = "take_file"
+    request: str
     number: int
     name: str
     left: int
@@ -343,7 +347,7 @@ class ConsoleLink:
                     elif isinstance(request, OpenTake):
                         if opening is not None:
                             opening.cancel()
-                        opening = asyncio.create_task(self._send_take(page, request.number))
+                        opening = asyncio.create_task(self._send_take(page, request))
                     elif isinstance(request, StartTake):
                         self._recorder.record(request.task, self._following(), list(self._cameras.pictures()))
                     elif isinstance(request, FinishTake):
@@ -372,6 +376,9 @@ class ConsoleLink:
                 del self._sessions[session]
 
     async def _place(self, request: PlaceArm) -> None:
+        copying = {arm for pair in self._rig.pairs() for arm in (pair.leader, pair.follower)}
+        if request.arm in copying or any(self._places.of(arm) == request.place for arm in copying):
+            return
         here = any(arm.id == request.arm for arm in self._rig.arms())
         if here or (request.place is None and self._places.of(request.arm) is not None):
             await asyncio.to_thread(self._places.put, request.arm, request.place)
@@ -387,16 +394,19 @@ class ConsoleLink:
                     with suppress(OSError):
                         await asyncio.to_thread(self._recorder.answer, number, worked)
                 case DeleteTake(number=number):
-                    await asyncio.to_thread(self._recorder.delete, number)
+                    with suppress(OSError):
+                        await asyncio.to_thread(self._recorder.delete, number)
 
-    async def _send_take(self, page: ServerConnection, number: int) -> None:
+    async def _send_take(self, page: ServerConnection, take: OpenTake) -> None:
         with suppress(ConnectionClosed, OSError):
-            files = await asyncio.to_thread(self._recorder.files, number)
+            files = await asyncio.to_thread(self._recorder.files, take.number)
             for left, (name, path) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
                 part, more = 0, True
                 while more:
                     data, more = await asyncio.to_thread(_part_of, path, part)
-                    header = TakeFileHeader(number=number, name=name, left=left, more=more)
+                    header = TakeFileHeader(
+                        request=take.request, number=take.number, name=name, left=left, more=more
+                    )
                     await page.send(_with_header(header, data))
                     part += 1
 

@@ -106,7 +106,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
             ],
             "pairs": [],
             "cameras": [],
-            "recorder": {"step": "idle", "number": None, "seconds": 0.0, "problem": None},
+            "recorder": {"step": "idle", "number": None, "seconds": 0.0, "problem": None, "taken": None},
         }
 
     talk(tmp_path / "workstation.json", page)
@@ -258,6 +258,30 @@ def test_only_the_page_that_started_a_session_keeps_it_going_but_any_page_can_le
     asyncio.run(run())
 
 
+def test_arms_keep_their_places_while_one_copies_the_other(tmp_path: Path):
+    path = tmp_path / "w.json"
+    Places(path).put("A1", LEFT_LEADER)
+
+    class CopyingRig(StillRig):
+        def pairs(self) -> list[PairReading]:
+            return [PairReading("A1", "Z9", "session-1", None)]
+
+    async def run() -> None:
+        link = linked(CopyingRig(), path)
+        async with link.open(0) as port, console(port) as page:
+            leader = LEFT_LEADER.model_dump()
+            await page.send(json.dumps({"type": "place_arm", "arm": "B2", "place": leader}))
+            await page.send(json.dumps({"type": "place_arm", "arm": "A1", "place": None}))
+            follower = {"side": "right", "role": "follower"}
+            await page.send(json.dumps({"type": "place_arm", "arm": "B2", "place": follower}))
+            while await placed(page, "B2") is None:
+                pass
+            assert await placed(page, "B2") == follower
+            assert await placed(page, "A1") == leader
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 def test_letting_go_never_waits_for_the_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     rig, busy = FollowingRig(), Event()
     monkeypatch.setattr(Recorder, "answer", lambda *_: busy.wait(5))
@@ -308,7 +332,7 @@ def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.Monke
         async with connect(
             f"ws://127.0.0.1:{port}", origin=Origin(CONSOLE), proxy=None, max_size=None
         ) as socket:
-            await socket.send(json.dumps({"type": "open_take", "number": 1}))
+            await socket.send(json.dumps({"type": "open_take", "number": 1, "request": "request-1"}))
             parts: list[bytes] = []
             more = True
             while more:
@@ -316,6 +340,7 @@ def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.Monke
                 if isinstance(message, bytes):
                     header, _, data = message.partition(b"\n")
                     more = json.loads(header)["more"]
+                    assert json.loads(header)["request"] == "request-1"
                     parts.append(data)
         assert len(parts) == 3
         assert b"".join(parts) == film
