@@ -41,6 +41,7 @@ class PretendArm:
         self.offset_works = True
         self.before_write: Callable[[int, int], None] | None = None
         self.lose_replies = 0
+        self.stuck: dict[int, int] = {}
         self.fault = 0
         self.write_fault = 0
         self.broken_sign: int | None = None
@@ -73,6 +74,8 @@ class PretendArm:
         return (self._position(motor) - (offset if self.offset_works else -offset)) % TICKS_PER_TURN
 
     def _position(self, motor: int) -> int:
+        if motor in self.stuck:
+            return self.stuck[motor]
         if self.registers[motor][40]:
             return self.registers[motor][42]
         if self.positions is not None:
@@ -88,9 +91,6 @@ class PretendArm:
         motor, length, instruction, address, *values = body
         if header != b"\xff\xff" or length != len(values) + 3 or received != checksum(body):
             raise ValueError("A damaged packet.")
-        if motor == 0xFE and instruction == 0x83:
-            self._keep_together(address, values)
-            return len(data)
         if instruction not in (0x02, 0x03):
             raise ValueError("Only READ and WRITE packets may reach an arm.")
         if motor in SO101_JOINTS.values() and motor not in self.silent:
@@ -122,13 +122,6 @@ class PretendArm:
         value = int.from_bytes(values, "little")
         self.registers[motor][address] = value
         self.written.append((motor, address, value))
-
-    def _keep_together(self, address: int, values: list[int]) -> None:
-        size, *rest = values
-        for at in range(0, len(rest), size + 1):
-            motor, *value = rest[at : at + size + 1]
-            if motor not in self.silent:
-                self._keep(motor, address, bytes(value))
 
     def read(self, size: int = 1, /) -> bytes:
         reply, self._reply = self._reply[:size], self._reply[size:]

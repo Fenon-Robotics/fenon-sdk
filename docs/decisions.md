@@ -11,8 +11,12 @@ five USB cameras. The follow rules are SO101-Studio's, made stricter:
   afterwards, and a goal never runs more than 300 ticks ahead of its joint, so a blocked arm doesn't snap free.
 - It stops and holds when the page goes quiet for 2 s, closes, or the arm in hand stops answering for 0.2 s. It never
   starts again by itself, and an unplug always ends it.
+- Each joint is read, then told its next goal, and its answer is checked for a fault before the next joint. The wrist roll
+  keeps 300 ticks clear of its encoder's zero, where a motor would go back the long way round; pushed across it anyway,
+  it holds where it is.
 - Letting go works from any page at any moment: it tries every motor even when one is silent, and is remembered for an
-  arm that is unplugged. Ending the program switches off every arm it switched on, or names the ones it couldn't.
+  arm that is unplugged. Ending the program switches off every arm it switched on before
+  it waits for anything else, or names the ones it couldn't.
 
 A take has 30 moments a second. An arm and a camera run on their own clocks, so each moment takes the latest reading of
 each: a picture at most 0.2 s old and never the same one more than five times running, an arm's reading at most 0.1 s

@@ -26,7 +26,6 @@ TICKS_PER_TURN = 4096
 
 _HEADER = b"\xff\xff"
 _READ = 0x02
-_EVERY_MOTOR = 0xFE
 _MODEL_NUMBER = 3
 _MIN_POSITION = 9
 _MAX_POSITION = 11
@@ -54,11 +53,6 @@ def packet(motor: int, instruction: int, address: int, values: bytes) -> bytes:
     return _HEADER + body + bytes((checksum(body),))
 
 
-def broadcast(instruction: int, values: bytes) -> bytes:
-    body = bytes((_EVERY_MOTOR, len(values) + 2, instruction)) + values
-    return _HEADER + body + bytes((checksum(body),))
-
-
 def reply_data(reply: bytes, motor: int, size: int, *, sound: bool = False) -> bytes | None:
     if len(reply) != size + 6 or not reply.startswith(_HEADER):
         return None
@@ -82,9 +76,6 @@ class MotorBus:
         self._link.reset_input_buffer()
         self._link.write(request)
         return self._link.read(reply_size)
-
-    def send(self, request: bytes) -> None:
-        self._link.write(request)
 
     def number(self, motor: int, address: int, size: int = 2) -> int:
         for _ in range(WORKSTATION_LIMITS.read_attempts):

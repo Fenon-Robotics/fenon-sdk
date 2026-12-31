@@ -290,3 +290,78 @@ def test_the_motors_get_their_own_speed_back(bench: Bench, rig: Rig):
     assert bench.robot.registers[1][46] == WorkstationLimits().motor_ticks_per_s
     rig.let_go("ROBOT")
     until(rig, lambda: not is_on(bench.robot) and bench.robot.registers[1][46] == 777)
+
+
+def test_a_hand_plugged_back_in_quickly_does_not_carry_on(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(HAND)
+    until(rig, lambda: [found.id for found in rig.arms()] == ["ROBOT"], stay="one")
+    bench.arms[HAND] = arm
+    arm.positions = {**STILL, 1: 2400}
+    until(rig, lambda: step(rig) == "holding", stay="one")
+    found = pair(rig)
+    assert found.state is not None
+    assert found.state.reason == "leader_lost"
+    assert bench.robot.registers[1][42] == 2048
+
+
+def test_the_hand_keeps_its_motors_when_the_session_ends_first(bench: Bench, rig: Rig):
+    bench.hand.registers[1][40] = 1
+    rig.follow("HAND", "ROBOT", "one", "start")
+    rig.follow("HAND", "ROBOT", "one", "leave")
+    until(rig, lambda: rig.pairs() == [])
+    time.sleep(0.05)
+    assert bench.hand.registers[1][40] == 1
+
+
+def test_an_arm_of_another_make_is_never_written_to(bench: Bench, tmp_path: Path):
+    bench.arms[ROBOT].model = 1200
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+    until(rig, lambda: [arm.status for arm in rig.arms()] == ["ready", "unsupported"])
+    rig.let_go("ROBOT")
+    rig.follow("HAND", "ROBOT", "one", "start")
+    time.sleep(0.05)
+    rig.close()
+    assert bench.robot.written == []
+
+
+def test_a_second_board_with_the_same_serial_does_not_lose_track_of_an_arm(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(ROBOT)
+    renamed = Board("20-1", ROBOT.device, ROBOT.serial)
+    bench.arms[renamed] = arm
+    until(rig, lambda: any(found.id == "20-1" and found.status == "ready" for found in rig.arms()))
+    until(rig, lambda: [found.id for found in rig.arms()] == ["20-1", "HAND"])
+    assert rig.maybe_on() == ["20-1"]
+    rig.close()
+    assert not is_on(arm)
+
+
+def test_speeds_are_put_back_after_a_cable_failed_halfway(bench: Bench, rig: Rig):
+    for motor in SO101_JOINTS.values():
+        bench.robot.registers[motor][46] = 777
+    join(rig)
+    arm = bench.robot
+
+    def unplug(motor: int, address: int) -> None:
+        if (motor, address) == (2, 46):
+            arm.unplugged = True
+
+    arm.before_write = unplug
+    rig.let_go("ROBOT")
+    until(rig, lambda: arm.unplugged)
+    assert not is_on(arm)
+    arm.before_write, arm.unplugged = None, False
+    until(rig, lambda: all(arm.registers[motor][46] == 777 for motor in SO101_JOINTS.values()))
+
+
+def test_an_arm_that_comes_back_just_as_the_program_ends_is_switched_off(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.robot
+    arm.unplugged = True
+    until(rig, lambda: pair(rig).problem == "arm_lost")
+    arm.unplugged = False
+    rig.close()
+    assert not is_on(arm)
+    assert rig.maybe_on() == []

@@ -11,6 +11,9 @@ calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``Let
 page names each attempt and each session; no other page can steer them. When the page goes away a
 calibration is cancelled, and a robot arm stops and holds. Any page may let an arm go.
 
+Whatever touches the disk waits in a queue of its own for each page, so ``LetGo`` and ``FollowArm`` never
+wait behind it. A take's files are sent in parts.
+
 ``version`` changes when an older page could misread the messages.
 """
 
@@ -19,6 +22,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -198,6 +202,7 @@ class TakeFileHeader(BaseModel):
     number: int
     name: str
     left: int
+    more: bool
 
 
 class LetGo(BaseModel):
@@ -216,10 +221,17 @@ class CalibrateArm(BaseModel):
     action: CalibrationAction
 
 
-_TakeMessage = StartTake | FinishTake | AnswerTake | DeleteTake
-_ArmMessage = PlaceArm | CalibrateArm | FollowArm | LetGo
-_PageMessage = _ArmMessage | ShowingArms | PlaceCamera | WatchBench | OpenTake | _TakeMessage
+_Chore = PlaceArm | PlaceCamera | StartTake | FinishTake | AnswerTake | DeleteTake
+_PageMessage = _Chore | CalibrateArm | FollowArm | LetGo | ShowingArms | WatchBench | OpenTake
 _PAGE_MESSAGE: TypeAdapter[_PageMessage] = TypeAdapter(Annotated[_PageMessage, Field(discriminator="type")])
+
+
+def _part_of(path: Path, part: int) -> tuple[bytes, bool]:
+    size = WORKSTATION_LIMITS.file_part_bytes
+    with path.open("rb") as file:
+        file.seek(part * size)
+        data = file.read(size)
+        return data, bool(file.read(1))
 
 
 def _with_header(header: BaseModel, data: bytes) -> bytes:
@@ -305,6 +317,8 @@ class ConsoleLink:
         sending = asyncio.create_task(self._send_state(page))
         watching: asyncio.Task[None] | None = None
         opening: asyncio.Task[None] | None = None
+        chores: asyncio.Queue[_Chore] = asyncio.Queue()
+        working = asyncio.create_task(self._do(chores))
         try:
             with suppress(ConnectionClosed):
                 async for message in page:
@@ -313,8 +327,8 @@ class ConsoleLink:
                     except ValidationError:
                         await page.close(_REFUSED, "Unknown message")
                         return
-                    if isinstance(request, PlaceArm):
-                        await self._place(request)
+                    if isinstance(request, _Chore):
+                        chores.put_nowait(request)
                     elif isinstance(request, CalibrateArm):
                         attempt = (request.arm, request.attempt)
                         if request.action == "start":
@@ -325,14 +339,10 @@ class ConsoleLink:
                         if watching is not None:
                             watching.cancel()
                         watching = asyncio.create_task(self._send_bench(page)) if request.on else None
-                    elif isinstance(request, PlaceCamera):
-                        await asyncio.to_thread(self._cameras.put, request.camera, request.view)
                     elif isinstance(request, OpenTake):
                         if opening is not None:
                             opening.cancel()
                         opening = asyncio.create_task(self._send_take(page, request.number))
-                    elif isinstance(request, _TakeMessage):
-                        await self._take(request)
                     elif isinstance(request, LetGo):
                         self._rig.let_go(request.arm)
                     elif isinstance(request, FollowArm):
@@ -345,6 +355,7 @@ class ConsoleLink:
                         self.arms_shown.set()
         finally:
             sending.cancel()
+            working.cancel()
             for task in (watching, opening):
                 if task is not None:
                     task.cancel()
@@ -360,23 +371,33 @@ class ConsoleLink:
         if here or (request.place is None and self._places.of(request.arm) is not None):
             await asyncio.to_thread(self._places.put, request.arm, request.place)
 
-    async def _take(self, request: _TakeMessage) -> None:
-        match request:
-            case StartTake(task=task):
-                self._recorder.record(task, self._following(), list(self._cameras.pictures()))
-            case FinishTake():
-                self._recorder.stop()
-            case AnswerTake(number=number, worked=worked):
-                await asyncio.to_thread(self._recorder.answer, number, worked)
-            case DeleteTake(number=number):
-                await asyncio.to_thread(self._recorder.delete, number)
+    async def _do(self, chores: asyncio.Queue[_Chore]) -> None:
+        while True:
+            match await chores.get():
+                case PlaceArm() as request:
+                    await self._place(request)
+                case PlaceCamera(camera=camera, view=view):
+                    await asyncio.to_thread(self._cameras.put, camera, view)
+                case StartTake(task=task):
+                    self._recorder.record(task, self._following(), list(self._cameras.pictures()))
+                case FinishTake():
+                    self._recorder.stop()
+                case AnswerTake(number=number, worked=worked):
+                    with suppress(OSError):
+                        await asyncio.to_thread(self._recorder.answer, number, worked)
+                case DeleteTake(number=number):
+                    await asyncio.to_thread(self._recorder.delete, number)
 
     async def _send_take(self, page: ServerConnection, number: int) -> None:
         with suppress(ConnectionClosed, OSError):
             files = await asyncio.to_thread(self._recorder.files, number)
             for left, (name, path) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
-                header = TakeFileHeader(number=number, name=name, left=left)
-                await page.send(_with_header(header, await asyncio.to_thread(path.read_bytes)))
+                part, more = 0, True
+                while more:
+                    data, more = await asyncio.to_thread(_part_of, path, part)
+                    header = TakeFileHeader(number=number, name=name, left=left, more=more)
+                    await page.send(_with_header(header, data))
+                    part += 1
 
     def _following(self) -> list[TakeArm]:
         arms: list[TakeArm] = []

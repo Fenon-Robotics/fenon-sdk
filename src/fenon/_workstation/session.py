@@ -88,6 +88,15 @@ def run_workstation(
         rig, Places(places), cameras, recorder, computer=computer, project=project, console=console
     )
 
+    def switch_everything_off() -> None:
+        rig.close()
+        for arm in rig.maybe_on():
+            if arm not in named:
+                named.add(arm)
+                say(f"Arm {arm} may still be switched on. Hold it, then switch its power off.")
+
+    named: set[str] = set()
+
     async def run() -> None:
         async with link.open(port):
             rig.start()
@@ -107,6 +116,7 @@ def run_workstation(
                     said = lines
             finally:
                 opening.cancel()
+                await asyncio.to_thread(switch_everything_off)
                 await asyncio.to_thread(recorder.close)
 
     try:
@@ -119,7 +129,6 @@ def run_workstation(
             ) from None
         raise
     finally:
+        switch_everything_off()
+        recorder.close()
         cameras.close()
-        rig.close()
-        for arm in rig.maybe_on():
-            say(f"Arm {arm} may still be switched on. Hold it, then switch its power off.")

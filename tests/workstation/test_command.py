@@ -318,6 +318,45 @@ def test_a_take_from_placing_the_arms_to_opening_its_files(tmp_path: Path):
     assert json.loads(files["signals.jsonl"].splitlines()[0])["arms"]["middle"]["state"]
 
 
+def test_ending_switches_the_arms_off_before_anything_that_can_get_stuck(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    order: list[str] = []
+    close_rig, close_recorder, close_cameras = Rig.close, Recorder.close, Cameras.close
+    monkeypatch.setattr(Rig, "close", lambda self: (order.append("arms"), close_rig(self)))
+    monkeypatch.setattr(Recorder, "close", lambda self: (order.append("takes"), close_recorder(self)))
+    monkeypatch.setattr(Cameras, "close", lambda self: (order.append("cameras"), close_cameras(self)))
+    monkeypatch.setattr(Rig, "maybe_on", lambda self: ["PRETEND-2"])
+    lines: list[str] = []
+
+    class StopError(Exception):
+        pass
+
+    def say(line: str) -> None:
+        lines.append(line)
+        if line.endswith("SO-101 connected"):
+            raise StopError
+
+    with pytest.raises(StopError):
+        run_workstation(
+            PretendBoards(),
+            feeds=PretendCameras(),
+            places=tmp_path / "workstation.json",
+            takes=tmp_path / "takes",
+            computer="bench",
+            project=PROJECT,
+            console=CONSOLE,
+            say=say,
+            open_page=lambda: None,
+            port=free_port(),
+        )
+    assert order[0] == "arms"
+    assert {"takes", "cameras"} <= set(order)
+    assert [line for line in lines if "may still be switched on" in line] == [
+        "Arm PRETEND-2 may still be switched on. Hold it, then switch its power off."
+    ]
+
+
 def test_a_second_workstation_says_one_is_running_and_touches_no_arm(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

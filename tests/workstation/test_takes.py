@@ -226,6 +226,33 @@ def test_a_camera_that_is_stuck_is_never_opened_twice(tmp_path: Path, monkeypatc
     assert not [thread for thread in enumerate_threads() if thread.name.startswith("fenon-camera")]
 
 
+def test_a_stuck_camera_renamed_by_another_one_leaving_is_not_opened_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(cameras_module, "WORKSTATION_LIMITS", WorkstationLimits(camera_retry_s=0.02))
+    feeds = StuckCameras()
+    cameras = Cameras(feeds, tmp_path / "cameras.json")
+    cameras.start()
+    until(lambda: len(cameras.readings()) == 2)
+    cameras.put(SECOND, "scene")
+    until(lambda: feeds.opened == [SECOND])
+    cameras.put(FIRST, "above")
+    feeds.cameras = [CameraDevice(FIRST, "Pretend camera", "pretend-2")]
+    time.sleep(0.15)
+    assert feeds.opened.count(FIRST) <= 1
+    feeds.release.set()
+    cameras.close()
+
+
+def test_nothing_is_recorded_after_closing(recorder: Recorder, cameras: Cameras, tmp_path: Path):
+    cameras.put(FIRST, "scene")
+    until(lambda: bool(cameras.pictures()))
+    recorder.close()
+    recorder.record("Move the cube", [ARM], ["scene"])
+    assert recorder.state.step == "idle"
+    assert not (tmp_path / "takes" / "unanswered").exists()
+
+
 @pytest.mark.parametrize(
     ("whole", "own", "is_camera"),
     [(0x84A00001, 0x04200001, True), (0x84A00001, 0x04A00000, False), (0x00000001, 0, True)],

@@ -90,6 +90,7 @@ class Recorder:
         self._thread: Thread | None = None
         self._takes: dict[int, Take] = {}
         self._changes = 0
+        self._is_closed = False
 
     def start(self) -> None:
         with self._disk:
@@ -111,7 +112,7 @@ class Recorder:
 
     def record(self, task: str, arms: list[TakeArm], cameras: list[CameraView]) -> None:
         with self._lock:
-            if self._state.step != "idle" or not arms or not cameras or not task.strip():
+            if self._is_closed or self._state.step != "idle" or not arms or not cameras or not task.strip():
                 return
             if len(self._takes) >= WORKSTATION_LIMITS.takes_per_project:
                 return
@@ -184,9 +185,11 @@ class Recorder:
             return {path.name: path for path in sorted(folder.iterdir()) if path.suffix in (".mp4", ".jsonl")}
 
     def close(self) -> None:
+        with self._lock:
+            self._is_closed = True
         self._finish.set()
         if self._thread is not None:
-            self._thread.join()
+            self._thread.join(WORKSTATION_LIMITS.longest_save_take_s)
 
     def _place(self, number: int) -> Path:
         return self._folder / f"take-{number:03}"

@@ -131,7 +131,7 @@ class Cameras:
             if view is not None:
                 views[view] = camera
             self._views = views
-        with self._saving:
+        with self._saving, suppress(OSError):
             self._save(views)
         self._follow()
 
@@ -198,9 +198,9 @@ class Cameras:
                     camera.stop.set()
                     self._leaving.append(self._open.pop(name))
             self._leaving = [camera for camera in self._leaving if camera.thread and camera.thread.is_alive()]
-            still_open = {camera.device.id for camera in self._leaving}
+            still_open = {camera.device.address for camera in self._leaving}
             for name, device in wanted.items():
-                if name not in self._open and name not in still_open:
+                if name not in self._open and device.address not in still_open:
                     camera = self._open[name] = _Camera(device)
                     camera.thread = Thread(
                         target=self._read, args=(camera,), name=f"fenon-camera-{name}", daemon=True

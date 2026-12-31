@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from threading import Event
 
 import pytest
 from websockets.asyncio.client import ClientConnection, connect
@@ -255,6 +256,53 @@ def test_only_the_page_that_started_a_session_keeps_it_going_but_any_page_can_le
             ]
 
     asyncio.run(run())
+
+
+def test_letting_go_never_waits_for_the_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    rig, busy = FollowingRig(), Event()
+    monkeypatch.setattr(Recorder, "answer", lambda *_: busy.wait(5))
+    monkeypatch.setattr(Places, "_save", lambda *_: busy.wait(5))
+
+    async def run() -> None:
+        link = linked(rig, tmp_path / "w.json")
+        async with link.open(0) as port, console(port) as page, console(port) as other:
+            await page.send(json.dumps({"type": "answer_take", "number": 1, "worked": True}))
+            place = {"side": "middle", "role": "leader"}
+            await other.send(json.dumps({"type": "place_arm", "arm": "A1", "place": place}))
+            await page.send(json.dumps({"type": "let_go", "arm": "B2"}))
+            async with asyncio.timeout(1):
+                while ("let_go", "B2") not in rig.asked:
+                    await page.recv()
+                while await placed(page, "A1") is None:
+                    pass
+            busy.set()
+
+    asyncio.run(run())
+
+
+def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    film = bytes(range(256)) * 10_000
+    path = tmp_path / "scene.mp4"
+    path.write_bytes(film)
+    monkeypatch.setattr(Recorder, "files", lambda *_: {"scene.mp4": path})
+
+    async def page(port: int) -> None:
+        async with connect(
+            f"ws://127.0.0.1:{port}", origin=Origin(CONSOLE), proxy=None, max_size=None
+        ) as socket:
+            await socket.send(json.dumps({"type": "open_take", "number": 1}))
+            parts: list[bytes] = []
+            more = True
+            while more:
+                message = await socket.recv()
+                if isinstance(message, bytes):
+                    header, _, data = message.partition(b"\n")
+                    more = json.loads(header)["more"]
+                    parts.append(data)
+        assert len(parts) == 3
+        assert b"".join(parts) == film
+
+    talk(tmp_path / "w.json", page)
 
 
 class CalibratingRig(StillRig):

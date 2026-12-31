@@ -41,6 +41,9 @@ class WorkstationLimits:
     motor_ticks_per_s: int = 2000
     motor_acceleration: int = 150
     release_period_s: float = 0.1
+    switch_on_pause_s: float = 0.5
+    file_part_bytes: int = 1 << 20
+    longest_save_take_s: float = 10.0
     release_at_end_s: float = 1.5
     follow_ticks_per_s: float = 1800.0
     join_ticks_per_s: float = 120.0
