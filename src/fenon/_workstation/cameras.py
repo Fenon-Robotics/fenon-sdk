@@ -149,6 +149,10 @@ class Cameras:
             ]
             return [self._reading(device, views.get(device.id)) for device in (*self._found, *missing)]
 
+    def are_live(self) -> bool:
+        placed = [camera for camera in self.readings() if camera.view is not None]
+        return bool(placed) and all(camera.status == "live" for camera in placed)
+
     def _reading(self, device: CameraDevice, view: CameraView | None) -> CameraReading:
         camera = self._open.get(device.id)
         if view is None:

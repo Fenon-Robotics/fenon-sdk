@@ -27,8 +27,10 @@ arm's ID, so they outlive an unplug, and move with it when a second board with t
 changes that ID. A silent motor doesn't stop the others from being switched off. When the program ends it
 switches off every arm in ``_switched_on``, opening its board once more if need be; ``maybe_on`` names the
 ones that couldn't be. ``_last_seen_on`` names every arm whose motors were on when it last answered, whoever
-switched them on, so stopping reaches it after a silence too; the end of the program leaves those alone.
-``_paces`` keeps each motor's own speed settings until they're confirmed back.
+switched them on, from the moment one motor says so, so stopping reaches it after a silence too. The end of
+the program leaves one it didn't switch on as it is (``stays_on``), and ``maybe_on`` names it as well.
+``_paces`` keeps each motor's own speed settings until they're confirmed back, which waits until the motors
+are off.
 
 An arm whose save never finished, in this run or an earlier one, is ``unfinished`` until it's calibrated
 again. That comes from the records on disk, so it shows with the arm unplugged too. A record whose board
@@ -90,6 +92,7 @@ class ArmReading:
     unfinished: bool = False
     good_until: float | None = None
     motors_on: bool = False
+    stays_on: bool = False
 
 
 @dataclass(frozen=True)
@@ -244,7 +247,7 @@ class Rig:
 
     def _unsettled(self) -> set[str]:
         with self._lock:
-            return self._tracked() | set(self._paces)
+            return self._tracked() | (set(self._paces) - self._last_seen_on)
 
     def arms(self) -> list[ArmReading]:
         now = self._monotonic()
@@ -252,9 +255,10 @@ class Rig:
             readings = {
                 reading.id: reading for reader in self._readers.values() for reading in reader.readings(now)
             }
-            for arm in self._tracked() | self._last_seen_on:
+            tracked = self._tracked()
+            for arm in tracked | self._last_seen_on:
                 reading = readings.get(arm) or ArmReading(arm, "", "silent")
-                readings[arm] = replace(reading, motors_on=True)
+                readings[arm] = replace(reading, motors_on=True, stays_on=arm not in tracked)
             for arm in self._unfinished_ids():
                 reading = readings.get(arm) or ArmReading(arm, "", "silent")
                 readings[arm] = replace(reading, unfinished=True, gripper_range=None)
@@ -339,7 +343,7 @@ class Rig:
 
     def maybe_on(self) -> list[str]:
         with self._lock:
-            return sorted(self._tracked())
+            return sorted(self._tracked() | self._last_seen_on)
 
     def _tracked(self) -> set[str]:
         return self._switched_on | self._releases | set(self._partly_on)
@@ -380,7 +384,7 @@ class Rig:
     def _give_pace_back(self, arm: str, bus: MotorBus) -> None:
         with self._lock:
             pace = self._paces.get(arm)
-            if pace is None or arm in self._switched_on or arm in self._partly_on:
+            if pace is None or arm in self._switched_on | self._last_seen_on | set(self._partly_on):
                 return
         with suppress(MotorSilentError):
             if _is_so101(bus) and put_pace(bus, pace):
@@ -448,8 +452,17 @@ class Rig:
         with self._lock:
             self._partly_on.setdefault(arm, set()).add(motor)
 
+    def _see_power(self, arm: str, bus: MotorBus) -> bool:
+        has_power = is_on(bus)
+        with self._lock:
+            if has_power:
+                self._last_seen_on.add(arm)
+            else:
+                self._last_seen_on.discard(arm)
+        return has_power
+
     def _look_at_power(self, arm: str, bus: MotorBus) -> bool:
-        if is_on(bus):
+        if self._see_power(arm, bus):
             return True
         self._note_off(arm, bus)
         return False
@@ -658,13 +671,13 @@ class Rig:
                 history.clear()
             if self._has_power_to_drop(reader.board.id):
                 self._release(reader.board.id, bus)
-                ready = replace(ready, motors_on=is_on(bus))
+                ready = replace(ready, motors_on=self._see_power(reader.board.id, bus))
             pair = self._pair_with(reader.board.id)
             if pair is None:
                 self._give_pace_back(reader.board.id, bus)
             if pair is not None and pair.follower == reader.board.id and not pair.is_over:
                 self._copy(reader, bus, ready, pair)
-                ready = replace(ready, motors_on=is_on(bus))
+                ready = replace(ready, motors_on=self._see_power(reader.board.id, bus))
                 history.clear()
                 continue
             began = self._monotonic()
@@ -673,6 +686,8 @@ class Rig:
             joints = {name: source.position(motor) for name, motor in SO101_JOINTS.items()}
             if pair is not None and is_leading and self._is_heard(pair):
                 self._lead(reader, bus, pair, began, joints)
+                if ready.motors_on and pair.leader_is_free.is_set():
+                    ready = replace(ready, motors_on=self._look_at_power(reader.board.id, bus))
             now = self._monotonic()
             history.append((now, joints))
             while now - history[0][0] > WORKSTATION_LIMITS.moved_window_s:

@@ -124,7 +124,16 @@ def _is_switched_off(bus: MotorBus, motor: int, may_write: Callable[[], bool]) -
 
 
 def is_on(bus: MotorBus) -> bool:
-    return any(bus.number(motor, TORQUE, 1) for motor in SO101_JOINTS.values())
+    silent: MotorSilentError | None = None
+    for motor in SO101_JOINTS.values():
+        try:
+            if bus.number(motor, TORQUE, 1):
+                return True
+        except MotorSilentError as error:
+            silent = error
+    if silent is not None:
+        raise silent
+    return False
 
 
 def _nearest_turn(before: int, after: int) -> int:

@@ -58,6 +58,11 @@ def describe(arm: ArmReading) -> str:
 
 
 def _holding(arm: ArmReading) -> str:
+    if arm.stays_on:
+        return (
+            f"Arm {arm.id}: its motors were on already, and Ctrl-C leaves them on. "
+            "To switch them off, hold the arm and press Stop arms in the Console."
+        )
     return f"Arm {arm.id}: its motors are on. Hold it before pressing Ctrl-C, which switches them off."
 
 

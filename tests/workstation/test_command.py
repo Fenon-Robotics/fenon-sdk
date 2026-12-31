@@ -4,6 +4,7 @@ import asyncio
 import json
 import socket
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -282,13 +283,9 @@ def test_a_take_from_placing_the_arms_to_opening_its_files(tmp_path: Path):
             await tell("watch_bench", on=True)
             await until(lambda state: len(state["cameras"]) == 2)
             await tell("place_camera", camera="Pretend camera#1", view="scene")
+            await until(lambda state: state["cameras"][0]["status"] == "live")
             await tell("follow_arm", **pair, action="start")
-            await until(
-                lambda state: (
-                    state["cameras"][0]["status"] == "live"
-                    and [found["step"] for found in state["pairs"]] == ["following"]
-                )
-            )
+            await until(lambda state: [found["step"] for found in state["pairs"]] == ["following"])
             await tell("start_take", task="Move the cube")
             await until(lambda state: state["recorder"]["seconds"] >= 0.3)
             await tell("finish_take")
@@ -397,3 +394,9 @@ def test_a_second_workstation_says_one_is_running_and_touches_no_arm(
 )
 def test_the_terminal_says_what_to_do(status: ArmStatus, says: str):
     assert says in session.describe(ArmReading("A1", "/dev/ttyACM0", status, used_by="python3.12"))
+
+
+def test_the_terminal_says_whether_ctrl_c_switches_an_arm_off():
+    arm = ArmReading("A1", "/dev/ttyACM0", "ready", motors_on=True)
+    assert "which switches them off" in session._holding(arm)
+    assert "Ctrl-C leaves them on" in session._holding(replace(arm, stays_on=True))

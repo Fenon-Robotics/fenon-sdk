@@ -10,7 +10,7 @@ arms are on screen, which other open Console pages don't say; ``CalibrateArm``, 
 calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``StopArms``, to switch every arm
 that may be powered off. A page names each attempt and each session; no other page can steer them. When the
 page goes away a calibration is cancelled, and a robot arm stops and holds. Any page may stop the arms.
-Copying starts only between arms placed as a pair at that moment.
+Copying starts only between arms placed as a pair at that moment, with a picture from every placed camera.
 
 Whatever touches the disk waits in a queue of its own for each page, so ``StopArms`` and ``FollowArm`` never
 wait behind it. An arm that is copying, or being copied, keeps its place until that has ended. A take's
@@ -325,7 +325,7 @@ class ConsoleLink:
                 yield next(iter(server.sockets)).getsockname()[1]
         finally:
             if self._working:
-                await asyncio.wait(self._working, timeout=WORKSTATION_LIMITS.stop_timeout_s)
+                await asyncio.wait(self._working, timeout=WORKSTATION_LIMITS.longest_save_s)
 
     async def _talk(self, page: ServerConnection) -> None:
         sending = asyncio.create_task(self._send_state(page))
@@ -372,7 +372,7 @@ class ConsoleLink:
                     elif isinstance(request, FollowArm):
                         session = (request.leader, request.follower, request.session)
                         is_start = request.action == "start"
-                        if is_start and not self._is_a_pair(request.leader, request.follower):
+                        if is_start and not self._may_start(request.leader, request.follower):
                             continue
                         if is_start:
                             self._sessions.setdefault(session, page)
@@ -435,6 +435,9 @@ class ConsoleLink:
         finally:
             for file in files.values():
                 file.close()
+
+    def _may_start(self, leader: str, follower: str) -> bool:
+        return self._is_a_pair(leader, follower) and self._cameras.are_live()
 
     def _is_a_pair(self, leader: str, follower: str) -> bool:
         lead, follow = self._places.of(leader), self._places.of(follower)

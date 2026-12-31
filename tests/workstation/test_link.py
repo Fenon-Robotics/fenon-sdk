@@ -226,6 +226,11 @@ def test_an_unreadable_file_counts_as_empty(tmp_path: Path):
     assert Places(path).of("A1") == LEFT_LEADER
 
 
+@pytest.fixture
+def filmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Cameras, "are_live", lambda _: True)
+
+
 class FollowingRig(StillRig):
     def __init__(self) -> None:
         self.asked: list[tuple[str, ...]] = []
@@ -237,6 +242,7 @@ class FollowingRig(StillRig):
         self.asked.append(("stop",))
 
 
+@pytest.mark.usefixtures("filmed")
 def test_only_the_page_that_started_a_session_keeps_it_going_but_any_page_can_let_go(tmp_path: Path):
     rig = FollowingRig()
     Places(tmp_path / "w.json").put("A1", LEFT_LEADER)
@@ -291,6 +297,37 @@ def test_arms_keep_their_places_while_one_copies_the_other(tmp_path: Path):
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
+def test_copying_starts_only_with_a_picture_from_every_placed_camera(tmp_path: Path):
+    path, cameras = tmp_path / "w.json", Cameras(PretendCameras(), tmp_path / "cameras.json")
+    Places(path).put("A1", LEFT_LEADER)
+    Places(path).put("B2", Place(side="left", role="follower"))
+    rig = FollowingRig()
+    recorder = Recorder(rig, cameras.pictures, tmp_path / "takes")
+    link = ConsoleLink(rig, Places(path), cameras, recorder, computer="bench", project="p", console=CONSOLE)
+
+    async def run() -> None:
+        async with link.open(0) as port, console(port) as page:
+            start = {"type": "follow_arm", "leader": "A1", "follower": "B2", "action": "start"}
+            await page.send(json.dumps({**start, "session": "session-early"}))
+            camera = next(iter(json.loads(await page.recv())["cameras"]))["id"]
+            await page.send(json.dumps({"type": "place_camera", "camera": camera, "view": "scene"}))
+            while json.loads(await page.recv())["cameras"][0]["status"] != "live":
+                pass
+            await page.send(json.dumps({**start, "session": "session-ready"}))
+            while not rig.asked:
+                await page.recv()
+        assert rig.asked[0] == ("A1", "B2", "session-ready", "start")
+
+    cameras.start()
+    try:
+        while not cameras.readings():
+            Event().wait(0.01)
+        asyncio.run(asyncio.wait_for(run(), 5))
+    finally:
+        cameras.close()
+
+
+@pytest.mark.usefixtures("filmed")
 def test_copying_starts_only_between_arms_placed_as_a_pair(tmp_path: Path):
     rig, path = FollowingRig(), tmp_path / "w.json"
     Places(path).put("A1", Place(side="left", role="follower"))
@@ -309,6 +346,7 @@ def test_copying_starts_only_between_arms_placed_as_a_pair(tmp_path: Path):
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
+@pytest.mark.usefixtures("filmed")
 def test_a_session_cannot_be_started_again_for_arms_placed_otherwise(tmp_path: Path):
     rig, path = FollowingRig(), tmp_path / "w.json"
     Places(path).put("A1", LEFT_LEADER)
@@ -332,7 +370,7 @@ def test_a_session_cannot_be_started_again_for_arms_placed_otherwise(tmp_path: P
 def test_places_are_saved_when_the_program_is_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     path, busy = tmp_path / "w.json", Event()
     save = Places._save
-    monkeypatch.setattr(Places, "_save", lambda self, arms: (busy.wait(1), save(self, arms)))
+    monkeypatch.setattr(Places, "_save", lambda self, arms: (busy.wait(2.5), save(self, arms)))
 
     async def run() -> None:
         async with linked(StillRig(), path).open(0) as port, console(port) as page:
