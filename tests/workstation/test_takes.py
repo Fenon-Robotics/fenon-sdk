@@ -388,3 +388,23 @@ def test_every_opening_of_a_camera_is_its_own(feeds: PretendCameras, cameras: Ca
         until(lambda: not cameras.pictures())
         time.sleep(0.05)
     assert len(sources) == 3
+
+
+def test_a_camera_that_ended_is_silent_at_once(tmp_path: Path):
+    class OneFrame(PretendCameras):
+        def pictures(self, camera: CameraDevice, stop: Event) -> Iterator[Frame]:
+            yield next(super().pictures(camera, stop))
+
+    cameras = Cameras(OneFrame(1), tmp_path / "cameras.json", monotonic=lambda: 0.0)
+    cameras.start()
+    try:
+        ends = time.monotonic() + 5
+        while not cameras.readings() and time.monotonic() < ends:
+            time.sleep(0.002)
+        cameras.put(cameras.readings()[0].id, "scene")
+        while cameras.readings()[0].status != "silent" and time.monotonic() < ends:
+            time.sleep(0.002)
+        assert cameras.readings()[0].status == "silent"
+        assert not cameras.are_live()
+    finally:
+        cameras.close()

@@ -17,7 +17,8 @@ own ID can steer it. Cancelling takes effect at once, before the next motor is s
 anything still queued, until saving has begun; then the save runs to its end, and ``close`` waits for it.
 
 A robot arm copies the arm a person holds on its own thread too (``follow.py``), from the other arm's latest
-reading. ``_pairs`` holds each such pair from the page's ``start``. It has to hear ``stay`` often or the
+reading. An arm whose motors were on before is refused, so ending never drops what someone else held up.
+``_pairs`` holds each such pair from the page's ``start``. It has to hear ``stay`` often or the
 robot arm stops and holds, and it belongs to one opening of the board: after an unplug only a new ``start``
 moves the arm.
 
@@ -133,6 +134,7 @@ class _Pair:
     leader: str
     follower: str
     heard_at: float
+    may_switch_on: Callable[[], bool]
     held: Event = field(default_factory=Event)
     left: Event = field(default_factory=Event)
     ended: Event = field(default_factory=Event)
@@ -294,7 +296,14 @@ class Rig:
                 else:
                     current.cancelled.set()
 
-    def follow(self, leader: str, follower: str, session: str, action: FollowAction) -> None:
+    def follow(
+        self,
+        leader: str,
+        follower: str,
+        session: str,
+        action: FollowAction,
+        may_switch_on: Callable[[], bool] = lambda: True,
+    ) -> None:
         with self._lock:
             pair = next((pair for pair in self._pairs if pair.follower == follower), None)
             if action == "start":
@@ -312,8 +321,10 @@ class Rig:
                     for reader in self._readers.values()
                     if reader.reading.status == "ready" and reader.board.kind == "so101"
                 }
-                if pair is None and leader != follower and is_free and {leader, follower} <= here:
-                    pair = _Pair(session, leader, follower, self._monotonic())
+                was_on = follower in self._last_seen_on - self._switched_on
+                can_start = is_free and not was_on and {leader, follower} <= here
+                if pair is None and leader != follower and can_start:
+                    pair = _Pair(session, leader, follower, self._monotonic(), may_switch_on)
                     if self._unfinished_ids() & {leader, follower}:
                         pair.problem = "not_calibrated"
                     self._pairs.append(pair)
@@ -660,6 +671,7 @@ class Rig:
             motors_on=self._look_at_power(reader.board.id, bus),
         )
         history: deque[tuple[float, dict[str, int]]] = deque()
+        looked_at = self._monotonic()
         while not reader.stop.is_set():
             if reader.attempt is not None:
                 self._calibrate(reader, bus, ready, reader.attempt)
@@ -675,6 +687,10 @@ class Rig:
             pair = self._pair_with(reader.board.id)
             if pair is None:
                 self._give_pace_back(reader.board.id, bus)
+            is_looking_due = self._monotonic() - looked_at >= WORKSTATION_LIMITS.search_period_s
+            if ready.motors_on and is_looking_due and (pair is None or pair.is_over):
+                ready = replace(ready, motors_on=self._look_at_power(reader.board.id, bus))
+                looked_at = self._monotonic()
             if pair is not None and pair.follower == reader.board.id and not pair.is_over:
                 self._copy(reader, bus, ready, pair)
                 ready = replace(ready, motors_on=self._see_power(reader.board.id, bus))
@@ -742,16 +758,20 @@ class Rig:
             return not pair.ended.is_set() and not reader.stop.is_set() and not self._is_wanted_off(arm)
 
         def may_move() -> bool:
-            return is_wanted() and self._is_heard(pair)
+            has_joined = pair.state is not None and pair.state.step != "lining_up"
+            return is_wanted() and self._is_heard(pair) and (has_joined or pair.may_switch_on())
 
         def leader() -> LeaderSample | None:
             with self._lock:
                 return None if pair.lost_leader.is_set() else pair.lead
 
         with self._lock:
-            is_left_on = arm in self._partly_on
+            is_left_on, is_ours = arm in self._partly_on, arm in self._switched_on
         if pair.reader is not None or is_left_on:
             pair.problem = "arm_lost"
+            return
+        if not is_ours and self._see_power(arm, bus):
+            self._drop(pair)
             return
         pair.reader = reader
         follower: Follower | None = None

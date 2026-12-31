@@ -368,9 +368,8 @@ def test_an_arm_that_comes_back_just_as_the_program_ends_is_switched_off(bench: 
     assert rig.maybe_on() == []
 
 
-def test_a_failed_start_only_lets_go_of_what_it_switched_on(bench: Bench, rig: Rig):
+def test_a_failed_start_is_undone_once_the_arm_answers(bench: Bench, rig: Rig):
     arm = bench.robot
-    arm.registers[1].update({40: 1, 42: 2048})
 
     def lose(motor: int, address: int) -> None:
         if (motor, address) == (3, 40):
@@ -381,9 +380,7 @@ def test_a_failed_start_only_lets_go_of_what_it_switched_on(bench: Bench, rig: R
     until(rig, lambda: bool(rig.pairs()) and pair(rig).problem == "arm_lost", stay="one")
     assert arm.registers[2][40] == 1
     arm.before_write, arm.silent = None, set()
-    until(rig, lambda: not arm.registers[2][40] and not arm.registers[3][40])
-    time.sleep(0.05)
-    assert arm.registers[1][40] == 1
+    until(rig, lambda: not is_on(arm))
 
 
 def test_a_hand_whose_cable_flickers_does_not_carry_on(bench: Bench, rig: Rig):
@@ -574,28 +571,6 @@ def test_letting_go_of_a_silent_arm_we_know_is_remembered(bench: Bench, rig: Rig
     until(rig, lambda: rig.maybe_on() == [])
 
 
-def test_a_start_called_off_never_makes_an_arm_ours(bench: Bench, rig: Rig):
-    arm = bench.robot
-    arm.registers[2].update({40: 1, 42: 2048, 46: 100})
-    waiting, going = Event(), Event()
-
-    def pause(motor: int, address: int) -> None:
-        if not waiting.is_set():
-            waiting.set()
-            going.wait(5)
-
-    arm.before_write = pause
-    rig.follow("HAND", "ROBOT", "one", "start")
-    until(rig, waiting.is_set, stay="one")
-    rig.follow("HAND", "ROBOT", "one", "hold")
-    going.set()
-    until(rig, lambda: rig.pairs() == [])
-    until(rig, lambda: robot(rig).stays_on)
-    rig.close()
-    assert arm.registers[2][40] == 1
-    assert rig.maybe_on() == ["ROBOT"]
-
-
 def test_letting_go_by_the_name_an_arm_had_a_moment_ago(bench: Bench, rig: Rig):
     join(rig)
     arm = bench.arms.pop(ROBOT)
@@ -619,12 +594,9 @@ def test_stopping_reaches_an_arm_the_page_has_not_heard_of_yet(bench: Bench, rig
     until(rig, lambda: not is_on(bench.hand))
 
 
-@pytest.mark.parametrize("was_on", [False, True])
-def test_ending_during_a_start_drops_nothing_and_frees_only_an_arm_that_is_off(
-    bench: Bench, rig: Rig, was_on: bool
-):
-    arm, limit = bench.robot, WorkstationLimits().motor_ticks_per_s
-    arm.registers[2].update({40: int(was_on), 42: 2048, 46: 100})
+def test_ending_during_a_start_gives_the_speeds_back(bench: Bench, rig: Rig):
+    arm = bench.robot
+    arm.registers[2][46] = 100
     waiting, going = Event(), Event()
 
     def pause(motor: int, address: int) -> None:
@@ -638,9 +610,8 @@ def test_ending_during_a_start_drops_nothing_and_frees_only_an_arm_that_is_off(
     rig._stop.set()
     going.set()
     rig.close()
-    assert arm.registers[2][40] == int(was_on)
-    speeds = [arm.registers[motor][46] for motor in SO101_JOINTS.values()]
-    assert speeds == ([limit] * 6 if was_on else [0, 100, 0, 0, 0, 0])
+    assert not is_on(arm)
+    assert [arm.registers[motor][46] for motor in SO101_JOINTS.values()] == [0, 100, 0, 0, 0, 0]
 
 
 def test_an_old_name_never_leads_to_the_twin_that_took_its_socket(bench: Bench, tmp_path: Path):
@@ -740,30 +711,6 @@ def test_an_arm_that_was_on_is_remembered_from_the_first_motor_that_says_so(benc
     assert rig.maybe_on() == ["HAND"]
 
 
-def test_an_arm_that_was_on_before_keeps_the_speed_limit_until_it_is_off(bench: Bench, tmp_path: Path):
-    arm, limit = bench.robot, WorkstationLimits().motor_ticks_per_s
-    arm.registers[1].update({40: 1, 42: 2048, 46: 777})
-
-    def refuse(motor: int, address: int) -> None:
-        if (motor, address) == (3, 40):
-            rig.follow("HAND", "ROBOT", "one", "hold")
-
-    arm.before_write = refuse
-    rig = Rig(bench, calibrations=tmp_path)
-    rig.start()
-    until(rig, lambda: [arm.status for arm in rig.arms()] == ["ready", "ready"])
-    rig.follow("HAND", "ROBOT", "one", "start")
-    until(rig, lambda: (2, 40, 1) in arm.written, stay="one")
-    until(rig, lambda: arm.registers[2][40] == 0 and not rig.pairs())
-    time.sleep(0.1)
-    assert (arm.registers[1][40], arm.registers[1][46]) == (1, limit)
-    assert robot(rig).stays_on
-    rig.stop_all()
-    until(rig, lambda: not is_on(arm) and arm.registers[1][46] == 777)
-    rig.close()
-    assert rig.maybe_on() == []
-
-
 def test_a_hand_let_go_for_a_session_no_longer_counts_as_on(bench: Bench, tmp_path: Path):
     bench.hand.registers[2].update({40: 1, 42: 2048})
     rig = Rig(bench, calibrations=tmp_path)
@@ -774,3 +721,49 @@ def test_a_hand_let_go_for_a_session_no_longer_counts_as_on(bench: Bench, tmp_pa
     until(rig, lambda: not rig.arms()[0].motors_on, stay="one")
     rig.close()
     assert rig.maybe_on() == []
+
+
+@pytest.mark.parametrize("is_known", [False, True])
+def test_an_arm_that_was_on_before_is_never_started_or_written_to(
+    bench: Bench, tmp_path: Path, is_known: bool
+):
+    arm = bench.robot
+    if is_known:
+        arm.registers[1].update({40: 1, 42: 2048})
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+    until(rig, lambda: [arm.status for arm in rig.arms()] == ["ready", "ready"])
+    arm.registers[1].update({40: 1, 42: 2048})
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: rig.pairs() == [] and robot(rig).stays_on, stay="one")
+    time.sleep(0.05)
+    rig.close()
+    assert arm.written == []
+    assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_an_arm_that_went_off_by_itself_no_longer_counts_as_on(bench: Bench, tmp_path: Path):
+    bench.hand.registers[2][40] = 1
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+    until(rig, lambda: rig.arms() != [] and rig.arms()[0].motors_on)
+    bench.hand.registers[2][40] = 0
+    until(rig, lambda: not rig.arms()[0].motors_on)
+    rig.close()
+    assert rig.maybe_on() == []
+
+
+def test_the_motors_stay_off_while_a_camera_has_no_picture(bench: Bench, rig: Rig):
+    has_picture = Event()
+    rig.follow("HAND", "ROBOT", "one", "start", has_picture.is_set)
+    until(rig, lambda: step(rig) == "lining_up", stay="one")
+    ends = time.monotonic() + 0.1
+    while time.monotonic() < ends:
+        rig.follow("HAND", "ROBOT", "one", "stay")
+        time.sleep(0.002)
+    assert bench.robot.written == []
+    has_picture.set()
+    until(rig, lambda: step(rig) == "following", stay="one")
+    has_picture.clear()
+    time.sleep(0.05)
+    assert step(rig) == "following"

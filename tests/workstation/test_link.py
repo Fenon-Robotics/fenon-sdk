@@ -87,6 +87,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "can_calibrate": False,
                     "unfinished": False,
                     "motors_on": False,
+                    "stays_on": False,
                 },
                 {
                     "id": "B2",
@@ -102,6 +103,7 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                     "can_calibrate": False,
                     "unfinished": False,
                     "motors_on": False,
+                    "stays_on": False,
                 },
             ],
             "pairs": [],
@@ -235,7 +237,14 @@ class FollowingRig(StillRig):
     def __init__(self) -> None:
         self.asked: list[tuple[str, ...]] = []
 
-    def follow(self, leader: str, follower: str, session: str, action: str) -> None:
+    def follow(
+        self,
+        leader: str,
+        follower: str,
+        session: str,
+        action: str,
+        may_switch_on: Callable[[], bool] = lambda: True,
+    ) -> None:
         self.asked.append((leader, follower, session, action))
 
     def stop_all(self) -> None:

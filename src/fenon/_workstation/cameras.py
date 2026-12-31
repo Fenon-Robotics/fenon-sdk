@@ -164,7 +164,8 @@ class Cameras:
             return CameraReading(
                 device.id, device.name, view, "silent" if camera and camera.failed else "opening"
             )
-        is_live = self._monotonic() - picture.at <= WORKSTATION_LIMITS.camera_silence_s
+        is_fresh = self._monotonic() - picture.at <= WORKSTATION_LIMITS.camera_silence_s
+        is_live = is_fresh and camera is not None and not camera.failed
         size = picture.frame.width, picture.frame.height
         return CameraReading(device.id, device.name, view, "live" if is_live else "silent", *size)
 

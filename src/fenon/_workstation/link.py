@@ -10,7 +10,8 @@ arms are on screen, which other open Console pages don't say; ``CalibrateArm``, 
 calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``StopArms``, to switch every arm
 that may be powered off. A page names each attempt and each session; no other page can steer them. When the
 page goes away a calibration is cancelled, and a robot arm stops and holds. Any page may stop the arms.
-Copying starts only between arms placed as a pair at that moment, with a picture from every placed camera.
+Copying starts only between arms placed as a pair at that moment, with a picture from every placed camera,
+which has to last until the motors are on.
 
 Whatever touches the disk waits in a queue of its own for each page, so ``StopArms`` and ``FollowArm`` never
 wait behind it. An arm that is copying, or being copied, keeps its place until that has ended. A take's
@@ -69,6 +70,7 @@ class ArmState(BaseModel):
     can_calibrate: bool
     unfinished: bool
     motors_on: bool
+    stays_on: bool
 
 
 class State(BaseModel):
@@ -309,6 +311,7 @@ class ConsoleLink:
             can_calibrate=arm.can_calibrate,
             unfinished=arm.unfinished,
             motors_on=arm.motors_on,
+            stays_on=arm.stays_on,
         )
 
     @asynccontextmanager
@@ -377,7 +380,7 @@ class ConsoleLink:
                         if is_start:
                             self._sessions.setdefault(session, page)
                         if self._sessions.get(session) is page:
-                            self._rig.follow(*session, request.action)
+                            self._rig.follow(*session, request.action, self._cameras.are_live)
                     elif request.project == self._project:
                         self.arms_shown.set()
         finally:
