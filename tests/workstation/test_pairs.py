@@ -659,3 +659,55 @@ def test_an_old_name_never_leads_to_the_twin_that_took_its_socket(bench: Bench, 
     until(rig, lambda: not is_on(arm))
     assert is_on(hand)
     rig.close()
+
+
+@pytest.mark.parametrize("ending", ["stop", "exit"])
+def test_a_joint_that_will_not_switch_off_keeps_its_speed_limit(bench: Bench, rig: Rig, ending: str):
+    arm, limit = bench.robot, WorkstationLimits().motor_ticks_per_s
+
+    def refuse(motor: int, address: int) -> None:
+        tries_off = address == 40 and arm.registers[motor][40] == 1
+        arm.ignore_next_write = motor == 1 and tries_off
+        if (motor, address) == (3, 40):
+            rig.follow("HAND", "ROBOT", "one", "hold")
+
+    arm.before_write = refuse
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: arm.registers[1][40] == 1, stay="one")
+    until(rig, lambda: arm.registers[2][40] == 0 and bool(rig.maybe_on()))
+    if ending == "exit":
+        rig.close()
+        assert rig.maybe_on() == ["ROBOT"]
+    else:
+        rig.stop_all()
+        time.sleep(0.1)
+    assert arm.registers[1][40] == 1
+    assert arm.registers[1][46] == limit
+    if ending == "stop":
+        arm.before_write, arm.ignore_next_write = None, False
+        until(rig, lambda: not is_on(arm) and arm.registers[1][46] == 0)
+
+
+def test_stopping_reaches_an_arm_that_was_on_before_it_went_silent(bench: Bench, tmp_path: Path):
+    bench.hand.registers[2][40] = 1
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+    until(rig, lambda: [arm.motors_on for arm in rig.arms()] == [True, False])
+    bench.hand.silent = {5}
+    until(rig, lambda: rig.arms()[0].status == "silent")
+    assert rig.arms()[0].motors_on
+    rig.stop_all()
+    bench.hand.silent = set()
+    until(rig, lambda: not is_on(bench.hand))
+    until(rig, lambda: [arm.motors_on for arm in rig.arms()] == [False, False])
+    rig.close()
+
+
+def test_ending_leaves_an_arm_alone_that_was_on_before(bench: Bench, tmp_path: Path):
+    bench.hand.registers[2][40] = 1
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+    until(rig, lambda: [arm.motors_on for arm in rig.arms()] == [True, False])
+    rig.close()
+    assert bench.hand.registers[2][40] == 1
+    assert rig.maybe_on() == []

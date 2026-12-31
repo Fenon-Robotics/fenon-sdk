@@ -313,17 +313,19 @@ class ConsoleLink:
 
     @asynccontextmanager
     async def open(self, port: int = WORKSTATION_LIMITS.link_port) -> AsyncGenerator[int]:
-        async with serve(
-            self._talk,
-            WORKSTATION_LIMITS.link_host,
-            port,
-            origins=[Origin(self._console)],
-            compression=None,
-            max_size=WORKSTATION_LIMITS.max_message_bytes,
-        ) as server:
-            yield next(iter(server.sockets)).getsockname()[1]
-        if self._working:
-            await asyncio.wait(self._working, timeout=WORKSTATION_LIMITS.stop_timeout_s)
+        try:
+            async with serve(
+                self._talk,
+                WORKSTATION_LIMITS.link_host,
+                port,
+                origins=[Origin(self._console)],
+                compression=None,
+                max_size=WORKSTATION_LIMITS.max_message_bytes,
+            ) as server:
+                yield next(iter(server.sockets)).getsockname()[1]
+        finally:
+            if self._working:
+                await asyncio.wait(self._working, timeout=WORKSTATION_LIMITS.stop_timeout_s)
 
     async def _talk(self, page: ServerConnection) -> None:
         sending = asyncio.create_task(self._send_state(page))
@@ -369,7 +371,10 @@ class ConsoleLink:
                         self._rig.stop_all()
                     elif isinstance(request, FollowArm):
                         session = (request.leader, request.follower, request.session)
-                        if request.action == "start" and self._is_a_pair(request.leader, request.follower):
+                        is_start = request.action == "start"
+                        if is_start and not self._is_a_pair(request.leader, request.follower):
+                            continue
+                        if is_start:
                             self._sessions.setdefault(session, page)
                         if self._sessions.get(session) is page:
                             self._rig.follow(*session, request.action)

@@ -309,6 +309,45 @@ def test_copying_starts_only_between_arms_placed_as_a_pair(tmp_path: Path):
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
+def test_a_session_cannot_be_started_again_for_arms_placed_otherwise(tmp_path: Path):
+    rig, path = FollowingRig(), tmp_path / "w.json"
+    Places(path).put("A1", LEFT_LEADER)
+    Places(path).put("B2", Place(side="left", role="follower"))
+
+    async def run() -> None:
+        async with linked(rig, path).open(0) as port, console(port) as page:
+            start = {"type": "follow_arm", "leader": "A1", "follower": "B2", "session": "session-1"}
+            await page.send(json.dumps({**start, "action": "start"}))
+            right = {"side": "right", "role": "follower"}
+            await page.send(json.dumps({"type": "place_arm", "arm": "B2", "place": right}))
+            await page.send(json.dumps({**start, "action": "start"}))
+            await page.send(json.dumps({"type": "stop_arms"}))
+            while ("stop",) not in rig.asked:
+                await page.recv()
+        assert rig.asked[:2] == [("A1", "B2", "session-1", "start"), ("stop",)]
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_places_are_saved_when_the_program_is_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path, busy = tmp_path / "w.json", Event()
+    save = Places._save
+    monkeypatch.setattr(Places, "_save", lambda self, arms: (busy.wait(1), save(self, arms)))
+
+    async def run() -> None:
+        async with linked(StillRig(), path).open(0) as port, console(port) as page:
+            for arm, role in (("A1", "leader"), ("B2", "follower")):
+                place = {"side": "left", "role": role}
+                await page.send(json.dumps({"type": "place_arm", "arm": arm, "place": place}))
+            while await placed(page, "B2") is None:
+                pass
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(run())
+    assert Places(path).of("B2") == Place(side="left", role="follower")
+
+
 def test_a_take_that_cannot_be_opened_says_so(tmp_path: Path):
     async def page(port: int) -> None:
         async with console(port) as socket:

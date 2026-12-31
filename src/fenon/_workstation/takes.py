@@ -121,7 +121,7 @@ class Recorder:
                 return
             if len(self._takes) >= WORKSTATION_LIMITS.takes_per_project:
                 return
-            number = max(self._takes, default=0) + 1
+            number = max((*self._takes, *self._taken_numbers()), default=0) + 1
             take = Take(
                 id=uuid4().hex,
                 number=number,
@@ -209,6 +209,10 @@ class Recorder:
         self._finish.set()
         if self._thread is not None:
             self._thread.join(WORKSTATION_LIMITS.longest_save_take_s)
+
+    def _taken_numbers(self) -> list[int]:
+        names = [path.name.removeprefix("take-") for path in self._folder.glob("take-*")]
+        return [int(name) for name in names if name.isdecimal()]
 
     def _place(self, number: int) -> Path:
         return self._folder / f"take-{number:03}"

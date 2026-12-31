@@ -364,3 +364,27 @@ def test_a_full_project_says_so(recorder: Recorder, cameras: Cameras, monkeypatc
     until(lambda: recorder.state.step == "check")
     recorder.answer(taken_id(recorder), True)
     assert recorder.state.is_full
+
+
+def test_a_folder_we_cannot_read_never_gets_in_the_way(recorder: Recorder, cameras: Cameras, tmp_path: Path):
+    stranger = tmp_path / "takes" / "take-001"
+    stranger.mkdir(parents=True)
+    (stranger / "take.json").write_text("{}")
+    record(recorder, cameras, 0.1)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    recorder.answer(taken_id(recorder), True)
+    assert [take.number for take in recorder.takes[1]] == [2]
+    assert (stranger / "take.json").read_text() == "{}"
+
+
+def test_every_opening_of_a_camera_is_its_own(feeds: PretendCameras, cameras: Cameras):
+    sources: set[int] = set()
+    for _ in range(3):
+        cameras.put(FIRST, "scene")
+        until(lambda: bool(cameras.pictures()))
+        sources.add(cameras.pictures()["scene"].source)
+        cameras.put(FIRST, None)
+        until(lambda: not cameras.pictures())
+        time.sleep(0.05)
+    assert len(sources) == 3

@@ -8,6 +8,7 @@ found in; the person sees each picture before recording.
 
 from __future__ import annotations
 
+import itertools
 import os
 import tempfile
 import time
@@ -85,6 +86,7 @@ class _Camera:
     thread: Thread | None = None
     picture: Picture | None = None
     failed: bool = False
+    opening: int = field(default_factory=itertools.count().__next__)
 
 
 class Cameras:
@@ -213,7 +215,7 @@ class Cameras:
             for frame in self._feeds.pictures(camera.device, camera.stop):
                 if camera.stop.is_set():
                     return
-                picture = Picture(self._monotonic(), as_recorded(frame), id(camera))
+                picture = Picture(self._monotonic(), as_recorded(frame), camera.opening)
                 with self._lock:
                     camera.picture = picture
         camera.failed = True
