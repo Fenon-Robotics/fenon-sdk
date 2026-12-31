@@ -42,6 +42,18 @@ class WorkstationLimits:
     join_s: float = 1.5
     longest_step_s: float = 0.05
     page_word_s: float = 2.0
+    take_hz: int = 30
+    picture_max_age_s: float = 0.25
+    sample_max_age_s: float = 0.1
+    camera_silence_s: float = 1.0
+    camera_retry_s: float = 2.0
+    camera_pause_s: float = 0.005
+    camera_open_s: float = 5.0
+    picture_width: int = 640
+    preview_width: int = 320
+    preview_period_s: float = 0.1
+    longest_take_s: float = 600.0
+    takes_per_project: int = 256
 
 
 WORKSTATION_LIMITS = WorkstationLimits()

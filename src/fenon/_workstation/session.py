@@ -12,12 +12,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .._core import FenonError
+from .cameras import CameraFeeds, Cameras
 from .can import CanBoards
 from .config import WORKSTATION_LIMITS
 from .link import ConsoleLink
 from .places import Places
 from .ports import Boards
 from .rig import ArmReading, Rig
+from .takes import Recorder
 
 _NO_ARMS = (
     "No arms found yet. Check the USB cable and the arm's power, and a Piper's CAN adapter. "
@@ -54,6 +56,10 @@ def describe(arm: ArmReading) -> str:
             return f"{name}: this arm isn't supported (motor models {models})."
 
 
+def _holding(arm: ArmReading) -> str:
+    return f"Arm {arm.id}: its motors are on. Hold it before pressing Ctrl-C, which switches them off."
+
+
 async def _open_unless_shown(link: ConsoleLink, open_page: Callable[[], None]) -> None:
     try:
         await asyncio.wait_for(link.arms_shown.wait(), WORKSTATION_LIMITS.page_wait_s)
@@ -65,7 +71,9 @@ def run_workstation(
     boards: Boards,
     *,
     can: CanBoards | None = None,
+    feeds: CameraFeeds,
     places: Path,
+    takes: Path,
     computer: str,
     project: str,
     console: str,
@@ -74,18 +82,26 @@ def run_workstation(
     port: int = WORKSTATION_LIMITS.link_port,
 ) -> None:
     rig = Rig(boards, calibrations=places.with_name("calibration"), can=can)
-    link = ConsoleLink(rig, Places(places), computer=computer, project=project, console=console)
+    cameras = Cameras(feeds, places.with_name(f"{places.stem}-cameras.json"))
+    recorder = Recorder(rig, cameras.pictures, takes / project)
+    link = ConsoleLink(
+        rig, Places(places), cameras, recorder, computer=computer, project=project, console=console
+    )
 
     async def run() -> None:
         async with link.open(port):
             rig.start()
+            cameras.start()
+            recorder.start()
             say("Ready for the Console. Keep this window open while you use the arms. Press Ctrl-C to stop.")
             opening = asyncio.create_task(_open_unless_shown(link, open_page))
             said: set[str] | None = None
             try:
                 while True:
                     await asyncio.sleep(WORKSTATION_LIMITS.search_period_s)
-                    lines = {describe(arm) for arm in rig.arms() if arm.status != "looking"} or {_NO_ARMS}
+                    arms = rig.arms()
+                    lines = {describe(arm) for arm in arms if arm.status != "looking"} or {_NO_ARMS}
+                    lines |= {_holding(arm) for arm in arms if arm.motors_on}
                     for line in sorted(lines - (said or set())):
                         say(line)
                     said = lines
@@ -102,4 +118,6 @@ def run_workstation(
             ) from None
         raise
     finally:
+        recorder.close()
+        cameras.close()
         rig.close()

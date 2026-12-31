@@ -10,13 +10,16 @@ from __future__ import annotations
 import math
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from threading import Event
 from typing import ClassVar
 
+from .cameras import CameraDevice, named
 from .can import CanLink, CanMessage
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, BoardLink, checksum
 from .piper import PIPER_JOINTS
 from .ports import Board
+from .video import Frame
 
 _SWAY_TICKS = 300
 _SWAY_S = 4.0
@@ -56,6 +59,11 @@ class PretendArm:
     @gripper_range.setter
     def gripper_range(self, ends: tuple[int, int]) -> None:
         self.registers[SO101_JOINTS["gripper"]].update({9: ends[0], 11: ends[1]})
+
+    def keep_as_calibrated(self) -> None:
+        for name, motor in SO101_JOINTS.items():
+            if name not in ("wrist_roll", "gripper"):
+                self.registers[motor].update({9: 800, 11: 3300})
 
     def _reported(self, motor: int) -> int:
         stored = self.registers[motor][31]
@@ -141,7 +149,38 @@ class PretendBoards:
         return self.boards
 
     def open(self, board: Board) -> BoardLink:
-        return PretendArm()
+        arm = PretendArm()
+        arm.keep_as_calibrated()
+        return arm
+
+
+class PretendCameras:
+    def __init__(self, count: int = 2) -> None:
+        self.cameras = named([("Pretend camera", f"pretend-{n}") for n in range(1, count + 1)])
+        self.opened: list[str] = []
+        self.frozen: set[str] = set()
+
+    def present(self) -> list[CameraDevice]:
+        return list(self.cameras)
+
+    def pictures(self, camera: CameraDevice, stop: Event) -> Iterator[Frame]:
+        self.opened.append(camera.id)
+        colour = 90 + 60 * (len(self.opened) % 3)
+        while not stop.is_set():
+            if camera.id not in self.frozen:
+                yield _moving_bar(time.monotonic(), colour)
+            stop.wait(1 / 60)
+
+
+def _moving_bar(now: float, colour: int) -> Frame:
+    frame = Frame(320, 240, "yuv420p")
+    at = int(now / _SWAY_S % 1 * 280)
+    row = bytes(60 for _ in range(at)) + bytes(220 for _ in range(40)) + bytes(60 for _ in range(280 - at))
+    light, *tints = frame.planes
+    light.update(row.ljust(light.line_size, b"\0") * 240)
+    for tint in tints:
+        tint.update(bytes((colour,)) * tint.buffer_size)
+    return frame
 
 
 class PretendPiperPair:

@@ -87,6 +87,7 @@ class PairReading:
     session: str
     state: FollowState | None
     problem: FollowProblem | None = None
+    ranges: dict[str, tuple[int, int]] = field(default_factory=dict[str, tuple[int, int]])
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,7 @@ class _Pair:
     ended: Event = field(default_factory=Event)
     leader_is_free: Event = field(default_factory=Event)
     leader_gripper: tuple[int, int] = (0, 1)
+    ranges: dict[str, tuple[int, int]] = field(default_factory=dict[str, tuple[int, int]])
     lead: LeaderSample | None = None
     sample: PairSample | None = None
     state: FollowState | None = None
@@ -277,7 +279,7 @@ class Rig:
     def pairs(self) -> list[PairReading]:
         with self._lock:
             return [
-                PairReading(pair.leader, pair.follower, pair.session, pair.state, pair.problem)
+                PairReading(pair.leader, pair.follower, pair.session, pair.state, pair.problem, pair.ranges)
                 for pair in self._pairs
             ]
 
@@ -492,6 +494,7 @@ class Rig:
 
         try:
             follower = Follower(bus)
+            pair.ranges = follower.ranges
             while is_wanted():
                 began = self._monotonic()
                 joints = {name: bus.position(motor) for name, motor in SO101_JOINTS.items()}

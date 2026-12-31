@@ -2,11 +2,15 @@
 
 It listens on 127.0.0.1 only. The browser names the page's origin, and only the Console the person signed in
 to is let in; a request without an origin is refused too. The program sends ``State`` about 15 times a
-second. The page may say five things: ``PlaceArm``, where an arm stands; ``ShowingArms``, which project's
+second. A page that sends ``WatchBench`` also gets every camera's picture and the list of takes; one that
+never does hears only ``State``, so an older page isn't confused. Pictures and a take's files are binary:
+one line of JSON, then the bytes. The page may say where things stand (``PlaceArm``, ``PlaceCamera``),
+start, finish, answer, delete and open takes, and say four things more: ``ShowingArms``, which project's
 arms are on screen, which other open Console pages don't say; ``CalibrateArm``, the person's next step in a
-calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``LetGo``, to switch it off.
-A page names each attempt and each session; no other page can steer them. When the page goes away a
+calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``LetGo``, to switch it off. A
+page names each attempt and each session; no other page can steer them. When the page goes away a
 calibration is cancelled, and a robot arm stops and holds. Any page may let an arm go.
+
 ``version`` changes when an older page could misread the messages.
 """
 
@@ -23,11 +27,13 @@ from websockets.exceptions import ConnectionClosed
 from websockets.typing import Origin
 
 from .calibration import Step
+from .cameras import Cameras, CameraStatus, CameraView, Previews
 from .config import WORKSTATION_LIMITS
 from .follow import FollowStep, HoldReason
 from .places import Place, Places
 from .ports import ArmKind
 from .rig import ArmReading, ArmStatus, CalibrationAction, FollowProblem, PairReading, Rig
+from .takes import Recorder, RecorderStep, Take, TakeArm, TakeProblem
 
 LINK_VERSION = 1
 _REFUSED = 1008
@@ -66,6 +72,8 @@ class State(BaseModel):
     project: str
     arms: list[ArmState]
     pairs: list[PairReport]
+    cameras: list[CameraReport]
+    recorder: RecorderReport
 
 
 class PlaceArm(BaseModel):
@@ -95,6 +103,26 @@ class PairReport(BaseModel):
     problem: FollowProblem | None
 
 
+class CameraReport(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    view: CameraView | None
+    status: CameraStatus
+    width: int | None
+    height: int | None
+
+
+class RecorderReport(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    step: RecorderStep
+    number: int | None
+    seconds: float
+    problem: TakeProblem | None
+
+
 class FollowArm(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -103,6 +131,73 @@ class FollowArm(BaseModel):
     follower: str
     session: str = Field(min_length=8, max_length=64)
     action: Literal["start", "stay", "hold"]
+
+
+class PlaceCamera(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["place_camera"]
+    camera: str
+    view: CameraView | None
+
+
+class WatchBench(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["watch_bench"]
+    on: bool
+
+
+class StartTake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["start_take"]
+    task: str = Field(min_length=1, max_length=200)
+
+
+class FinishTake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["finish_take"]
+
+
+class AnswerTake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["answer_take"]
+    number: int
+    worked: bool | None
+
+
+class DeleteTake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["delete_take"]
+    number: int
+
+
+class OpenTake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["open_take"]
+    number: int
+
+
+class TakeList(BaseModel):
+    type: Literal["takes"] = "takes"
+    takes: list[Take]
+
+
+class PictureHeader(BaseModel):
+    type: Literal["picture"] = "picture"
+    view: CameraView
+
+
+class TakeFileHeader(BaseModel):
+    type: Literal["take_file"] = "take_file"
+    number: int
+    name: str
+    left: int
 
 
 class LetGo(BaseModel):
@@ -121,8 +216,14 @@ class CalibrateArm(BaseModel):
     action: CalibrationAction
 
 
-_PageMessage = PlaceArm | ShowingArms | CalibrateArm | FollowArm | LetGo
+_TakeMessage = StartTake | FinishTake | AnswerTake | DeleteTake | OpenTake
+_ArmMessage = PlaceArm | CalibrateArm | FollowArm | LetGo
+_PageMessage = _ArmMessage | ShowingArms | PlaceCamera | WatchBench | _TakeMessage
 _PAGE_MESSAGE: TypeAdapter[_PageMessage] = TypeAdapter(Annotated[_PageMessage, Field(discriminator="type")])
+
+
+def _with_header(header: BaseModel, data: bytes) -> bytes:
+    return header.model_dump_json().encode() + b"\n" + data
 
 
 def _pair(pair: PairReading) -> PairReport:
@@ -139,8 +240,20 @@ def _pair(pair: PairReading) -> PairReport:
 
 
 class ConsoleLink:
-    def __init__(self, rig: Rig, places: Places, *, computer: str, project: str, console: str) -> None:
+    def __init__(
+        self,
+        rig: Rig,
+        places: Places,
+        cameras: Cameras,
+        recorder: Recorder,
+        *,
+        computer: str,
+        project: str,
+        console: str,
+    ) -> None:
         self._rig = rig
+        self._cameras = cameras
+        self._recorder = recorder
         self._places = places
         self._computer = computer
         self._project = project
@@ -155,6 +268,8 @@ class ConsoleLink:
             project=self._project,
             arms=[self._arm(arm) for arm in self._rig.arms()],
             pairs=[_pair(pair) for pair in self._rig.pairs()],
+            cameras=[CameraReport.model_validate(camera) for camera in self._cameras.readings()],
+            recorder=RecorderReport.model_validate(self._recorder.state),
         )
 
     def _arm(self, arm: ArmReading) -> ArmState:
@@ -188,6 +303,7 @@ class ConsoleLink:
 
     async def _talk(self, page: ServerConnection) -> None:
         sending = asyncio.create_task(self._send_state(page))
+        watching: asyncio.Task[None] | None = None
         try:
             with suppress(ConnectionClosed):
                 async for message in page:
@@ -204,6 +320,14 @@ class ConsoleLink:
                             self._attempts.setdefault(attempt, page)
                         if self._attempts.get(attempt) is page:
                             self._rig.calibrate(*attempt, request.action)
+                    elif isinstance(request, WatchBench):
+                        if watching is not None:
+                            watching.cancel()
+                        watching = asyncio.create_task(self._send_bench(page)) if request.on else None
+                    elif isinstance(request, PlaceCamera):
+                        await asyncio.to_thread(self._cameras.put, request.camera, request.view)
+                    elif isinstance(request, _TakeMessage):
+                        await self._take(page, request)
                     elif isinstance(request, LetGo):
                         self._rig.let_go(request.arm)
                     elif isinstance(request, FollowArm):
@@ -216,6 +340,8 @@ class ConsoleLink:
                         self.arms_shown.set()
         finally:
             sending.cancel()
+            if watching is not None:
+                watching.cancel()
             for attempt in [attempt for attempt, owner in self._attempts.items() if owner is page]:
                 self._rig.calibrate(*attempt, "cancel")
                 del self._attempts[attempt]
@@ -227,6 +353,44 @@ class ConsoleLink:
         here = any(arm.id == request.arm for arm in self._rig.arms())
         if here or (request.place is None and self._places.of(request.arm) is not None):
             await asyncio.to_thread(self._places.put, request.arm, request.place)
+
+    async def _take(self, page: ServerConnection, request: _TakeMessage) -> None:
+        match request:
+            case StartTake(task=task):
+                self._recorder.record(task, self._following(), list(self._cameras.pictures()))
+            case FinishTake():
+                self._recorder.stop()
+            case AnswerTake(number=number, worked=worked):
+                await asyncio.to_thread(self._recorder.answer, number, worked)
+            case DeleteTake(number=number):
+                await asyncio.to_thread(self._recorder.delete, number)
+            case OpenTake(number=number):
+                files = await asyncio.to_thread(self._recorder.files, number)
+                for left, (name, path) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
+                    header = TakeFileHeader(number=number, name=name, left=left)
+                    await page.send(_with_header(header, await asyncio.to_thread(path.read_bytes)))
+
+    def _following(self) -> list[TakeArm]:
+        arms: list[TakeArm] = []
+        for pair in self._rig.pairs():
+            place = self._places.of(pair.follower)
+            if place is not None and pair.state is not None and pair.state.step == "following":
+                arms.append(
+                    TakeArm(side=place.side, follower=pair.follower, leader=pair.leader, ranges=pair.ranges)
+                )
+        return arms
+
+    async def _send_bench(self, page: ServerConnection) -> None:
+        previews, sent = Previews(), None
+        with suppress(ConnectionClosed):
+            while True:
+                changes, takes = self._recorder.takes
+                if changes != sent:
+                    await page.send(TakeList(takes=takes).model_dump_json())
+                    sent = changes
+                for view, picture in await asyncio.to_thread(previews.fresh, self._cameras.pictures()):
+                    await page.send(_with_header(PictureHeader(view=view), picture))
+                await asyncio.sleep(WORKSTATION_LIMITS.preview_period_s)
 
     async def _send_state(self, page: ServerConnection) -> None:
         with suppress(ConnectionClosed):

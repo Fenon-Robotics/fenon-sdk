@@ -10,9 +10,12 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import InvalidStatus
 from websockets.typing import Origin
 
+from fenon._workstation.cameras import Cameras
 from fenon._workstation.link import ConsoleLink
 from fenon._workstation.places import Place, Places
+from fenon._workstation.pretend import PretendCameras
 from fenon._workstation.rig import ArmReading, PairReading, Rig
+from fenon._workstation.takes import Recorder
 
 CONSOLE = "https://console.fenon.ai"
 JOINTS: dict[str, float] = {"shoulder_pan": 2048}
@@ -33,11 +36,17 @@ class StillRig(Rig):
         return []
 
 
+def linked(rig: Rig, places: Path, project: str = "p") -> ConsoleLink:
+    cameras = Cameras(PretendCameras(), places.with_name("cameras.json"))
+    recorder = Recorder(rig, cameras.pictures, places.with_name("takes"))
+    return ConsoleLink(
+        rig, Places(places), cameras, recorder, computer="bench", project=project, console=CONSOLE
+    )
+
+
 def talk(places: Path, page: Callable[[int], Awaitable[None]]) -> None:
     async def run() -> None:
-        link = ConsoleLink(
-            StillRig(), Places(places), computer="bench", project="proj_0123456789ab", console=CONSOLE
-        )
+        link = linked(StillRig(), places, "proj_0123456789ab")
         async with link.open(0) as port:
             await asyncio.wait_for(page(port), 5)
 
@@ -95,6 +104,8 @@ def test_the_console_sees_every_arm(tmp_path: Path):
                 },
             ],
             "pairs": [],
+            "cameras": [],
+            "recorder": {"step": "idle", "number": None, "seconds": 0.0, "problem": None},
         }
 
     talk(tmp_path / "workstation.json", page)
@@ -175,9 +186,7 @@ def test_a_missing_arm_can_lose_its_place(tmp_path: Path):
 
 def test_only_a_page_showing_this_projects_arms_counts_as_open(tmp_path: Path):
     async def run() -> None:
-        link = ConsoleLink(
-            StillRig(), Places(tmp_path / "w.json"), computer="b", project="proj_a", console=CONSOLE
-        )
+        link = linked(StillRig(), tmp_path / "w.json", "proj_a")
         async with link.open(0) as port, console(port) as socket:
             await socket.send(json.dumps({"type": "showing_arms", "project": "proj_b"}))
             await placed(socket, "A1")
@@ -229,7 +238,7 @@ def test_only_the_page_that_started_a_session_keeps_it_going_but_any_page_can_le
         await asyncio.sleep(0.05)
 
     async def run() -> None:
-        link = ConsoleLink(rig, Places(tmp_path / "w.json"), computer="b", project="p", console=CONSOLE)
+        link = linked(rig, tmp_path / "w.json")
         async with link.open(0) as port, console(port) as other:
             async with console(port) as page:
                 await ask(page, "session-mine", "start")
@@ -265,7 +274,7 @@ def test_leaving_cancels_only_that_pages_attempts(tmp_path: Path):
         await asyncio.sleep(0.05)
 
     async def run() -> None:
-        link = ConsoleLink(rig, Places(tmp_path / "w.json"), computer="b", project="p", console=CONSOLE)
+        link = linked(rig, tmp_path / "w.json")
         async with link.open(0) as port, console(port) as other:
             await ask(other, "attempt-other", "start")
             async with console(port) as page:

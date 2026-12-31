@@ -104,6 +104,10 @@ class Follower:
         self.state = FollowState("lining_up")
 
     @property
+    def ranges(self) -> dict[str, tuple[int, int]]:
+        return dict(self._ranges)
+
+    @property
     def goals(self) -> Mapping[str, int]:
         return dict(self._goals)
 

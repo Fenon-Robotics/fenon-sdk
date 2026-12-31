@@ -167,8 +167,10 @@ def _connect_workstation(args: argparse.Namespace) -> None:
         NoBoards,
         NoCanBoards,
         PretendBoards,
+        PretendCameras,
         PretendPipers,
         UsbBoards,
+        UsbCameras,
         can_boards,
         run_workstation,
     )
@@ -194,6 +196,8 @@ def _connect_workstation(args: argparse.Namespace) -> None:
         places=credential_path().with_name(
             "pretend-workstation.json" if args.pretend else "workstation.json"
         ),
+        feeds=PretendCameras() if args.pretend else UsbCameras(),
+        takes=Path.home() / "Fenon" / ("Pretend takes" if args.pretend else "Takes"),
         computer=socket.gethostname(),
         project=choice.project,
         console=console,
