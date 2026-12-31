@@ -5,8 +5,14 @@ from collections.abc import Callable
 import pytest
 
 from fenon._workstation.config import WORKSTATION_LIMITS
-from fenon._workstation.follow import Follower, LeaderSample, NotCalibratedError, switch_off
-from fenon._workstation.motors import SO101_JOINTS, MotorBus, MotorSilentError
+from fenon._workstation.follow import (
+    Follower,
+    LeaderSample,
+    NotCalibratedError,
+    calibrated_ranges,
+    switch_off,
+)
+from fenon._workstation.motors import SO101_JOINTS, MotorBus, MotorFaultError, MotorSilentError
 from fenon._workstation.pretend import PretendArm
 
 MIDDLE = dict.fromkeys(SO101_JOINTS, 2048)
@@ -157,7 +163,7 @@ def test_it_stops_and_holds_and_never_starts_again_by_itself(reason: str):
     pair.step(shoulder_pan=2600)
     assert goals(pair.arm) == held
     assert powered(pair.arm) == set(SO101_JOINTS.values())
-    assert switch_off(MotorBus(pair.arm))
+    assert switch_off(MotorBus(pair.arm)) == set()
     assert powered(pair.arm) == set()
 
 
@@ -280,7 +286,7 @@ def test_a_motor_that_goes_silent_right_after_switching_on_is_reported():
     pair.arm.before_write = lose
     with pytest.raises(MotorSilentError):
         pair.step()
-    assert pair.follower.left_on
+    assert pair.follower.left_on == {1, 3}
 
 
 def test_a_failed_attempt_waits_before_the_next():
@@ -357,7 +363,7 @@ def test_a_motor_with_a_fault_is_never_switched_on_but_can_be_switched_off():
     arm.before_write, arm.write_fault = None, 0
     arm.registers[2][40] = 1
     arm.fault = 32
-    assert switch_off(MotorBus(arm))
+    assert switch_off(MotorBus(arm)) == set()
     assert powered(arm) == set()
 
 
@@ -373,3 +379,114 @@ def test_a_motor_in_another_mode_cannot_follow():
     arm.registers[1][33] = 1
     with pytest.raises(NotCalibratedError):
         Follower(MotorBus(arm), monotonic=lambda: 0.0, before_power=lambda: None)
+
+
+def test_a_retry_of_switching_on_checks_the_joint_again():
+    pair = Pair(arm_at())
+    refused: list[int] = []
+
+    def refuse(motor: int, address: int) -> None:
+        if (motor, address) == (1, 40) and not refused:
+            refused.append(motor)
+            pair.arm.ignore_next_write = True
+            assert pair.arm.positions is not None
+            pair.arm.positions = {**pair.arm.positions, 1: 2600}
+
+    pair.arm.before_write = refuse
+    pair.step()
+    assert refused
+    assert pair.follower.state.step == "lining_up"
+    assert powered(pair.arm) == set()
+
+
+def test_a_joint_already_on_never_gets_a_goal_away_from_where_it_is():
+    arm = arm_at()
+    first = Pair(arm)
+    first.join()
+    arm.stuck = {1: 2100}
+    again = Pair(arm)
+    arm.written.clear()
+
+    def shove(motor: int, address: int) -> None:
+        if (motor, address) == (6, 46):
+            arm.stuck = {1: 2600}
+
+    arm.before_write = shove
+    again.step(shoulder_pan=2100)
+    assert again.follower.state.step == "lining_up"
+    assert [value for motor, address, value in arm.written if (motor, address) == (1, 42)] == []
+
+
+@pytest.mark.parametrize(("stops", "reason"), [("page", "page_gone"), ("hand", "leader_lost")])
+def test_the_rest_of_a_round_stops_with_the_page_or_the_hand(stops: str, reason: str):
+    pair = Pair(arm_at())
+    pair.join()
+    before = goals(pair.arm)
+    hand: list[LeaderSample] = []
+
+    def stop(motor: int, address: int) -> None:
+        if (motor, address) == (1, 42):
+            if stops == "page":
+                pair.may_move = lambda: False
+            else:
+                hand.clear()
+
+    pair.arm.before_write = stop
+    pair.now += PERIOD
+    lead = LeaderSample(pair.now, {**MIDDLE, "shoulder_pan": 2300, "shoulder_lift": 2300}, (1000, 3096))
+    hand.append(lead)
+    pair.follower.step(lambda: hand[0] if hand else None, lambda: pair.may_move())
+    after = goals(pair.arm)
+    assert after["shoulder_pan"] > before["shoulder_pan"]
+    assert after["shoulder_lift"] == before["shoulder_lift"]
+    assert (pair.follower.state.step, pair.follower.state.reason) == ("holding", reason)
+
+
+def test_a_goal_nobody_confirmed_is_not_taken_as_given():
+    pair = Pair(arm_at())
+    pair.join()
+    pair.arm.lose_replies = 1
+    pair.step(shoulder_pan=2300)
+    assert pair.follower.state.step == "following"
+    assert pair.follower.goals["shoulder_pan"] == goals(pair.arm)["shoulder_pan"]
+    pair.arm.lose_replies = 99
+    with pytest.raises(MotorSilentError):
+        pair.step(shoulder_pan=2300)
+
+
+def test_a_round_that_takes_too_long_ends_the_copying():
+    pair = Pair(arm_at())
+    pair.join()
+
+    def dawdle(motor: int, address: int) -> None:
+        pair.now += 0.03 if address == 42 else 0
+
+    pair.arm.before_write = dawdle
+    with pytest.raises(MotorSilentError, match="too slowly"):
+        pair.step()
+
+
+def test_one_fault_in_an_answer_is_enough():
+    arm = arm_at()
+    arm.fault_once = True
+    with pytest.raises(MotorFaultError):
+        MotorBus(arm).strictly().position(1)
+    assert MotorBus(arm).strictly().position(1) == 2048
+
+
+def test_a_measured_wrist_range_still_keeps_clear_of_zero():
+    arm = arm_at()
+    arm.registers[5].update({9: 1, 11: 4094})
+    margin = WORKSTATION_LIMITS.furthest_lead_ticks
+    assert calibrated_ranges(MotorBus(arm))["wrist_roll"] == (margin, 4095 - margin)
+
+
+def test_a_joint_forced_far_out_of_its_range_holds():
+    pair = Pair(arm_at(shoulder_pan=850))
+    for _ in range(61):
+        pair.step(shoulder_pan=850)
+    before = goals(pair.arm)["shoulder_pan"]
+    pair.arm.stuck = {1: 100}
+    pair.step(shoulder_pan=850)
+    assert (pair.follower.state.step, pair.follower.state.reason) == ("holding", "forced")
+    assert goals(pair.arm)["shoulder_pan"] == before

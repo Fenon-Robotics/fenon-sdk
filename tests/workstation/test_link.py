@@ -280,6 +280,24 @@ def test_letting_go_never_waits_for_the_disk(tmp_path: Path, monkeypatch: pytest
     asyncio.run(run())
 
 
+def test_finishing_a_take_never_waits_and_survives_leaving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    busy, finished = Event(), Event()
+    monkeypatch.setattr(Places, "_save", lambda *_: busy.wait(5))
+    monkeypatch.setattr(Recorder, "stop", lambda _: finished.set())
+
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            place = {"side": "middle", "role": "leader"}
+            await socket.send(json.dumps({"type": "place_arm", "arm": "A1", "place": place}))
+            await socket.send(json.dumps({"type": "finish_take"}))
+        async with asyncio.timeout(1):
+            while not finished.is_set():
+                await asyncio.sleep(0.01)
+        busy.set()
+
+    talk(tmp_path / "w.json", page)
+
+
 def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     film = bytes(range(256)) * 10_000
     path = tmp_path / "scene.mp4"

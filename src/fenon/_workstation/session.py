@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import errno
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .._core import FenonError
@@ -96,6 +97,7 @@ def run_workstation(
                 say(f"Arm {arm} may still be switched on. Hold it, then switch its power off.")
 
     named: set[str] = set()
+    last = ThreadPoolExecutor(1, "fenon-last")
 
     async def run() -> None:
         async with link.open(port):
@@ -116,7 +118,7 @@ def run_workstation(
                     said = lines
             finally:
                 opening.cancel()
-                await asyncio.to_thread(switch_everything_off)
+                await asyncio.get_running_loop().run_in_executor(last, switch_everything_off)
                 await asyncio.to_thread(recorder.close)
 
     try:

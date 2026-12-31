@@ -3,6 +3,7 @@
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -365,3 +366,78 @@ def test_an_arm_that_comes_back_just_as_the_program_ends_is_switched_off(bench: 
     rig.close()
     assert not is_on(arm)
     assert rig.maybe_on() == []
+
+
+def test_a_failed_start_only_lets_go_of_what_it_switched_on(bench: Bench, rig: Rig):
+    arm = bench.robot
+    arm.registers[1].update({40: 1, 42: 2048})
+
+    def lose(motor: int, address: int) -> None:
+        if (motor, address) == (3, 40):
+            arm.silent = {2, 3}
+
+    arm.before_write = lose
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: bool(rig.pairs()) and pair(rig).problem == "arm_lost", stay="one")
+    assert arm.registers[2][40] == 1
+    arm.before_write, arm.silent = None, set()
+    until(rig, lambda: not arm.registers[2][40] and not arm.registers[3][40])
+    time.sleep(0.05)
+    assert arm.registers[1][40] == 1
+
+
+def test_a_hand_whose_cable_flickers_does_not_carry_on(bench: Bench, rig: Rig):
+    bench.hand.positions = {**STILL, 1: 2600}
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: step(rig) == "lining_up", stay="one")
+    bench.hand.unplugged = True
+    until(rig, lambda: [arm.status for arm in rig.arms()] == ["silent", "ready"], stay="one")
+    bench.hand.unplugged, bench.hand.positions = False, dict(STILL)
+    until(rig, lambda: [arm.status for arm in rig.arms()] == ["ready", "ready"], stay="one")
+    for _ in range(20):
+        rig.follow("HAND", "ROBOT", "one", "stay")
+        time.sleep(0.005)
+    assert step(rig) == "lining_up"
+    assert not is_on(bench.robot)
+
+
+def test_an_arm_renamed_just_as_the_program_ends_is_switched_off(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.robot
+    arm.unplugged = True
+    until(rig, lambda: pair(rig).problem == "arm_lost")
+    rig._stop.set()
+    del bench.arms[ROBOT]
+    bench.arms[Board("20-1", ROBOT.device, ROBOT.serial)] = arm
+    arm.unplugged = False
+    rig.close()
+    assert not is_on(arm)
+    assert rig.maybe_on() == []
+
+
+def test_another_make_behind_the_same_board_is_not_written_to_at_the_end(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.unplugged = True
+    until(rig, lambda: pair(rig).problem == "arm_lost")
+    other = PretendArm(model=1200)
+    other.positions = dict(STILL)
+    bench.arms[ROBOT] = other
+    rig.close()
+    assert other.written == []
+    assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_letting_go_does_not_wait_for_calibration_records(
+    bench: Bench, rig: Rig, monkeypatch: pytest.MonkeyPatch
+):
+    join(rig)
+    busy = Event()
+    monkeypatch.setattr(rig_module, "unfinished_arms", lambda _: busy.wait(5) and set())
+    time.sleep(0.05)
+    bench.robot.silent = {3}
+    until(rig, lambda: pair(rig).problem == "arm_lost", stay="one")
+    rig.let_go("ROBOT")
+    bench.robot.silent = set()
+    until(rig, lambda: not is_on(bench.robot))
+    assert not busy.is_set()
+    busy.set()

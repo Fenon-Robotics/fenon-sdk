@@ -44,6 +44,10 @@ class MotorSilentError(Exception):
     pass
 
 
+class MotorFaultError(MotorSilentError):
+    pass
+
+
 def checksum(body: bytes) -> int:
     return ~sum(body) & 0xFF
 
@@ -83,6 +87,8 @@ class MotorBus:
             data = reply_data(reply, motor, size, sound=self._sound)
             if data is not None:
                 return int.from_bytes(data, "little")
+            if reply_data(reply, motor, size) is not None:
+                raise MotorFaultError(f"Motor {motor} reported a fault.")
         raise MotorSilentError(f"Motor {motor} didn't answer.")
 
     def model_number(self, motor: int) -> int:

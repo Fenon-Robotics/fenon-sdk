@@ -221,8 +221,9 @@ class CalibrateArm(BaseModel):
     action: CalibrationAction
 
 
-_Chore = PlaceArm | PlaceCamera | StartTake | FinishTake | AnswerTake | DeleteTake
-_PageMessage = _Chore | CalibrateArm | FollowArm | LetGo | ShowingArms | WatchBench | OpenTake
+_Chore = PlaceArm | PlaceCamera | AnswerTake | DeleteTake
+_NoWait = CalibrateArm | FollowArm | LetGo | ShowingArms | WatchBench | StartTake | FinishTake | OpenTake
+_PageMessage = _Chore | _NoWait
 _PAGE_MESSAGE: TypeAdapter[_PageMessage] = TypeAdapter(Annotated[_PageMessage, Field(discriminator="type")])
 
 
@@ -343,6 +344,10 @@ class ConsoleLink:
                         if opening is not None:
                             opening.cancel()
                         opening = asyncio.create_task(self._send_take(page, request.number))
+                    elif isinstance(request, StartTake):
+                        self._recorder.record(request.task, self._following(), list(self._cameras.pictures()))
+                    elif isinstance(request, FinishTake):
+                        self._recorder.stop()
                     elif isinstance(request, LetGo):
                         self._rig.let_go(request.arm)
                     elif isinstance(request, FollowArm):
@@ -378,10 +383,6 @@ class ConsoleLink:
                     await self._place(request)
                 case PlaceCamera(camera=camera, view=view):
                     await asyncio.to_thread(self._cameras.put, camera, view)
-                case StartTake(task=task):
-                    self._recorder.record(task, self._following(), list(self._cameras.pictures()))
-                case FinishTake():
-                    self._recorder.stop()
                 case AnswerTake(number=number, worked=worked):
                     with suppress(OSError):
                         await asyncio.to_thread(self._recorder.answer, number, worked)

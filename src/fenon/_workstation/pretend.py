@@ -41,6 +41,8 @@ class PretendArm:
         self.offset_works = True
         self.before_write: Callable[[int, int], None] | None = None
         self.lose_replies = 0
+        self.ignore_next_write = False
+        self.fault_once = False
         self.stuck: dict[int, int] = {}
         self.fault = 0
         self.write_fault = 0
@@ -98,7 +100,8 @@ class PretendArm:
                 [size] = values
                 value = self.model if address == 3 else self._reported(motor) if address == 56 else None
                 stored = self.registers[motor][address] if value is None else value
-                answer = bytes((motor, size + 2, self.fault)) + stored.to_bytes(size, "little")
+                fault, self.fault_once = self.fault or (32 if self.fault_once else 0), False
+                answer = bytes((motor, size + 2, fault)) + stored.to_bytes(size, "little")
             else:
                 if self.before_write is not None:
                     self.before_write(motor, address)
@@ -106,6 +109,9 @@ class PretendArm:
                         raise OSError("The board was unplugged.")
                     if motor in self.silent:
                         return len(data)
+                if self.ignore_next_write:
+                    self.ignore_next_write = False
+                    return len(data)
                 self._keep(motor, address, bytes(values))
                 if self.lose_replies:
                     self.lose_replies -= 1

@@ -4,14 +4,14 @@ The rules are the lab's (SO101-Studio), made stricter. The robot arm's motors st
 the two arms agrees within ``line_up_ticks`` (about 18 degrees) and the robot arm is inside its calibrated
 range. Each motor is told to stay where it is. Just before it switches on it is read again and has to pass
 the same checks, with the arm in hand and the page still answering. If one doesn't, the motors this attempt
-switched on go off again, and an arm that was already holding itself up goes on holding. ``left_on`` says
-that couldn't be confirmed.
+switched on go off again, and an arm that was already holding itself up goes on holding. ``left_on`` names
+the ones that couldn't be confirmed.
 
 From there its goal walks towards the arm in hand at a limited speed, slowly for the first ``join_s``. The
 motors get the same limit themselves (``Pace``), and a goal never gets further than ``furthest_lead_ticks``
 ahead of the joint, so an arm that was blocked doesn't snap free. Each joint is read, then told its next
-goal, and its reply is checked for a fault before the next joint's turn. A goal never leaves the calibrated
-range.
+goal, and has to confirm it without a fault before the next joint's turn; a round that takes too long ends
+the copying. A goal never leaves the calibrated range.
 
 ``step`` is called for every reading. It stops walking, and the arm holds its last goal, as soon as the page
 goes quiet or the arm in hand stops answering. It never starts again by itself: a new ``Follower`` has to
@@ -37,6 +37,7 @@ from .motors import (
     SO101_JOINTS,
     TICKS_PER_TURN,
     MotorBus,
+    MotorFaultError,
     MotorSilentError,
     packet,
     reply_data,
@@ -80,7 +81,12 @@ def calibrated_ranges(bus: MotorBus) -> Ranges:
     found = {name: bus.measured_range(motor) for name, motor in SO101_JOINTS.items()}
     if any(ends is None for name, ends in found.items() if name != _FREE_JOINT):
         raise NotCalibratedError
-    return {name: ends or _ROLL_RANGE for name, ends in found.items()}
+    ranges = {name: ends or _ROLL_RANGE for name, ends in found.items()}
+    low, high = ranges[_FREE_JOINT]
+    ranges[_FREE_JOINT] = max(low, _ROLL_RANGE[0]), min(high, _ROLL_RANGE[1])
+    if low >= high or ranges[_FREE_JOINT][0] >= ranges[_FREE_JOINT][1]:
+        raise NotCalibratedError
+    return ranges
 
 
 def read_pace(bus: MotorBus) -> Pace:
@@ -100,9 +106,8 @@ def switch_off(
     bus: MotorBus,
     motors: Iterable[int] = tuple(SO101_JOINTS.values()),
     may_write: Callable[[], bool] = lambda: True,
-) -> bool:
-    still_on = [motor for motor in motors if not _is_switched_off(bus, motor, may_write)]
-    return not still_on
+) -> set[int]:
+    return {motor for motor in motors if not _is_switched_off(bus, motor, may_write)}
 
 
 def _is_switched_off(bus: MotorBus, motor: int, may_write: Callable[[], bool]) -> bool:
@@ -138,9 +143,10 @@ class Follower:
             raise NotCalibratedError
         self._goals: dict[str, int] = {}
         self._roll = 0
+        self._lead: LeaderSample | None = None
         self._try_again_at = 0.0
         self.joints: dict[str, int] = {}
-        self.left_on = False
+        self.left_on: set[int] = set()
         self._joined_at = 0.0
         self._stepped_at = 0.0
         self.state = FollowState("lining_up")
@@ -158,12 +164,8 @@ class Follower:
             return
         if self.state.step == "lining_up":
             self._line_up(leader, may_move)
-        elif not may_move():
-            self.state = FollowState("holding", "page_gone")
-        elif (lead := self._fresh(leader)) is None:
-            self.state = FollowState("holding", "leader_lost")
         else:
-            self._walk(lead)
+            self._walk(leader, may_move)
 
     def _fresh(self, leader: Callable[[], LeaderSample | None]) -> LeaderSample | None:
         lead = leader()
@@ -195,71 +197,114 @@ class Follower:
     def _switch_on(self, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]) -> bool:
         pace = WORKSTATION_LIMITS.motor_acceleration, WORKSTATION_LIMITS.motor_ticks_per_s
         was_on = {motor for motor in SO101_JOINTS.values() if self._bus.number(motor, TORQUE, 1)}
-        tried: list[int] = []
+        tried: set[int] = set()
 
-        def may_switch_on() -> bool:
-            return may_move() and self._fresh(leader) is not None
+        def is_ready(name: str) -> bool:
+            at = self.joints[name] = self._bus.position(SO101_JOINTS[name])
+            lead = self._fresh(leader)
+            return lead is not None and self._is_near(name, at, lead) and may_move()
+
+        def is_ready_at_goal(name: str) -> bool:
+            is_near = is_ready(name)
+            return (
+                is_near and abs(self.joints[name] - self._goals[name]) <= 2 * WORKSTATION_LIMITS.still_ticks
+            )
 
         self._before_power()
         is_done = False
         try:
             put_pace(self._bus, dict.fromkeys(SO101_JOINTS.values(), pace))
-            self._goals = {
-                name: self._aim(motor, self._inside(name, self.joints[name]))
-                for name, motor in SO101_JOINTS.items()
-            }
             for name, motor in SO101_JOINTS.items():
-                at = self._bus.position(motor)
-                lead = self._fresh(leader)
-                is_still = abs(at - self._goals[name]) <= 2 * WORKSTATION_LIMITS.still_ticks
-                if lead is None or not is_still or not self._is_near(name, at, lead) or not may_move():
+                if not self._aim(name, motor, lambda name=name: is_ready(name)):
                     return False
-                if motor not in was_on:
-                    tried.append(motor)
-                    set_register(self._bus, motor, TORQUE, 1, 1, may_switch_on)
-            is_done = may_switch_on()
+            for name, motor in SO101_JOINTS.items():
+                if motor in was_on:
+                    continue
+                tried.add(motor)
+                set_register(self._bus, motor, TORQUE, 1, 1, lambda name=name: is_ready_at_goal(name))
+                if self._bus.number(motor, TORQUE, 1) != 1:
+                    return False
+            is_done = all(is_ready_at_goal(name) for name in SO101_JOINTS)
             return is_done
         finally:
             if not is_done and tried:
-                self.left_on = True
-                self.left_on = not switch_off(self._plain, tried)
+                self.left_on = tried
+                self.left_on = switch_off(self._plain, tried)
 
-    def _aim(self, motor: int, at: int) -> int:
+    def _aim(self, name: str, motor: int, is_ready: Callable[[], bool]) -> bool:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
+            if not is_ready():
+                return False
+            at = self._inside(name, self.joints[name])
             self._send_goal(motor, at)
             goal = self._bus.number(motor, _GOAL_POSITION)
             if abs(goal - at) <= WORKSTATION_LIMITS.still_ticks:
-                return goal
+                self._goals[name] = goal
+                return True
         raise MotorSilentError(f"Motor {motor} didn't take its own position as its goal.")
 
-    def _send_goal(self, motor: int, goal: int) -> None:
+    def _send_goal(self, motor: int, goal: int) -> bool:
         reply = self._bus.exchange(packet(motor, WRITE, _GOAL_POSITION, goal.to_bytes(2, "little")), 6)
-        if reply_data(reply, motor, 0) is not None and reply_data(reply, motor, 0, sound=True) is None:
-            raise MotorSilentError(f"Motor {motor} reported a fault.")
+        if reply_data(reply, motor, 0) is None:
+            return False
+        if reply_data(reply, motor, 0, sound=True) is None:
+            raise MotorFaultError(f"Motor {motor} reported a fault.")
+        return True
 
-    def _walk(self, leader: LeaderSample) -> None:
+    def _walk(self, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]) -> None:
         now = self._monotonic()
-        self._roll += _nearest_turn(self._roll % TICKS_PER_TURN, leader.joints[_FREE_JOINT])
-        wanted = self._copied(replace(leader, joints={**leader.joints, _FREE_JOINT: self._roll}))
         share = min(1.0, (now - self._joined_at) / WORKSTATION_LIMITS.join_s)
         slow, fast = WORKSTATION_LIMITS.join_ticks_per_s, WORKSTATION_LIMITS.follow_ticks_per_s
         since = min(now - self._stepped_at, WORKSTATION_LIMITS.longest_step_s)
         reach = round((slow + share * (fast - slow)) * since)
         self._stepped_at = now
-        ahead = WORKSTATION_LIMITS.furthest_lead_ticks
         for name, motor in SO101_JOINTS.items():
-            at, goal = self._bus.position(motor), self._goals[name]
-            self.joints[name] = at
-            if name == _FREE_JOINT and abs(at - goal) > TICKS_PER_TURN // 2:
-                self._goals[name] = self._aim(motor, at % TICKS_PER_TURN)
-                self.state = FollowState("holding", "forced")
-                return
-            stepped = goal + max(-reach, min(reach, self._inside(name, wanted[name]) - goal))
-            held = self._inside(name, max(at - ahead, min(at + ahead, stepped)))
-            self._send_goal(motor, held)
-            self._goals[name] = held
+            for _ in range(WORKSTATION_LIMITS.read_attempts):
+                if not self._may_go_on(name, motor, leader, may_move):
+                    return
+                goal = self._next_goal(name, reach)
+                if self._send_goal(motor, goal):
+                    self._goals[name] = goal
+                    break
+            else:
+                raise MotorSilentError(f"Motor {motor} didn't confirm its goal.")
+            if self._monotonic() - now > WORKSTATION_LIMITS.longest_round_s:
+                raise MotorSilentError("The motors answer too slowly to be moved.")
         if share == 1.0:
             self.state = FollowState("following")
+
+    def _may_go_on(
+        self, name: str, motor: int, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]
+    ) -> bool:
+        at = self.joints[name] = self._bus.position(motor)
+        ahead = WORKSTATION_LIMITS.furthest_lead_ticks
+        if not may_move():
+            self.state = FollowState("holding", "page_gone")
+            return False
+        self._lead = self._fresh(leader)
+        if self._lead is None:
+            self.state = FollowState("holding", "leader_lost")
+            return False
+        if name == _FREE_JOINT and abs(at - self._goals[name]) > TICKS_PER_TURN // 2:
+            self._send_goal(motor, at % TICKS_PER_TURN)
+            self._goals[name] = at % TICKS_PER_TURN
+            self.state = FollowState("holding", "forced")
+            return False
+        if abs(self._inside(name, at) - at) > ahead:
+            self.state = FollowState("holding", "forced")
+            return False
+        return True
+
+    def _next_goal(self, name: str, reach: int) -> int:
+        lead = self._lead
+        if lead is None:
+            return self._goals[name]
+        if name == _FREE_JOINT:
+            self._roll += _nearest_turn(self._roll % TICKS_PER_TURN, lead.joints[name])
+        wanted = self._copied(replace(lead, joints={**lead.joints, _FREE_JOINT: self._roll}))[name]
+        goal, at, ahead = self._goals[name], self.joints[name], WORKSTATION_LIMITS.furthest_lead_ticks
+        stepped = goal + max(-reach, min(reach, self._inside(name, wanted) - goal))
+        return self._inside(name, max(at - ahead, min(at + ahead, stepped)))
 
     def _inside(self, name: str, at: int) -> int:
         low, high = self._ranges[name]

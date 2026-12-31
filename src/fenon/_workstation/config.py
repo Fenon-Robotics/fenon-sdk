@@ -42,6 +42,8 @@ class WorkstationLimits:
     motor_acceleration: int = 150
     release_period_s: float = 0.1
     switch_on_pause_s: float = 0.5
+    longest_round_s: float = 0.15
+    reopen_at_end_s: float = 3.0
     file_part_bytes: int = 1 << 20
     longest_save_take_s: float = 10.0
     release_at_end_s: float = 1.5
