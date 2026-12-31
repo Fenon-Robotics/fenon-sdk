@@ -19,11 +19,12 @@ import shutil
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import BinaryIO, Literal, Protocol
+from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
 
@@ -47,6 +48,7 @@ class TakeArm(BaseModel):
 
 class Take(BaseModel):
     version: Literal[1] = 1
+    id: str
     number: int
     task: str
     recorded_at: datetime
@@ -65,6 +67,7 @@ class RecorderState:
     seconds: float = 0.0
     problem: TakeProblem | None = None
     taken: Take | None = None
+    is_full: bool = False
 
 
 class Bench(Protocol):
@@ -105,7 +108,7 @@ class Recorder:
     @property
     def state(self) -> RecorderState:
         with self._lock:
-            return self._state
+            return replace(self._state, is_full=len(self._takes) >= WORKSTATION_LIMITS.takes_per_project)
 
     @property
     def takes(self) -> tuple[int, list[Take]]:
@@ -120,6 +123,7 @@ class Recorder:
                 return
             number = max(self._takes, default=0) + 1
             take = Take(
+                id=uuid4().hex,
                 number=number,
                 task=task.strip(),
                 recorded_at=datetime.now(UTC),
@@ -136,28 +140,32 @@ class Recorder:
     def stop(self) -> None:
         self._finish.set()
 
-    def answer(self, number: int, worked: bool | None) -> None:
+    def answer(self, take_id: str, worked: bool | None) -> None:
         with self._disk:
             with self._lock:
-                is_waiting = self._state.step == "check" and self._state.number == number
+                taken = self._state.taken if self._state.step == "check" else None
+                is_waiting = taken is not None and taken.id == take_id
                 is_empty = not self._state.seconds
-                kept = self._takes.get(number)
+                kept = self._find(take_id)
             if is_waiting and (worked is None or is_empty):
                 shutil.rmtree(self._folder / _UNANSWERED, ignore_errors=True)
                 take = None
-            elif is_waiting and worked is not None:
-                take = self._keep(number, worked)
+            elif is_waiting and taken is not None and worked is not None:
+                take = self._keep(taken.number, worked)
             elif kept is not None and worked is not None:
                 take = kept.model_copy(update={"worked": worked and kept.problem is None})
-                _write(self._place(number) / "take.json", take.model_dump_json(indent=2))
+                _write(self._place(kept.number) / "take.json", take.model_dump_json(indent=2))
             else:
                 return
             with self._lock:
                 if is_waiting:
                     self._state = RecorderState()
                 if take is not None:
-                    self._takes = {**self._takes, number: take}
+                    self._takes = {**self._takes, take.number: take}
                     self._changes += 1
+
+    def _find(self, take_id: str) -> Take | None:
+        return next((take for take in self._takes.values() if take.id == take_id), None)
 
     def _keep(self, number: int, worked: bool) -> Take:
         unanswered = self._folder / _UNANSWERED
@@ -167,26 +175,31 @@ class Recorder:
         os.replace(unanswered, self._place(number))
         return take
 
-    def delete(self, number: int) -> None:
+    def delete(self, take_id: str) -> None:
         with self._disk:
             with self._lock:
-                if number not in self._takes:
-                    return
-            leaving = self._folder / f"{_DELETED}{number:03}"
+                take = self._find(take_id)
+            if take is None:
+                return
+            leaving = self._folder / f"{_DELETED}{take.number:03}"
             shutil.rmtree(leaving, ignore_errors=True)
-            os.replace(self._place(number), leaving)
+            os.replace(self._place(take.number), leaving)
             shutil.rmtree(leaving, ignore_errors=True)
             with self._lock:
-                self._takes = {at: take for at, take in self._takes.items() if at != number}
+                self._takes = {at: other for at, other in self._takes.items() if at != take.number}
                 self._changes += 1
 
-    def files(self, number: int) -> dict[str, BinaryIO]:
+    def files(self, take_id: str) -> dict[str, BinaryIO]:
         with self._disk:
             with self._lock:
-                is_waiting = self._state.step == "check" and self._state.number == number
-                if not is_waiting and number not in self._takes:
-                    return {}
-            folder = self._folder / _UNANSWERED if is_waiting else self._place(number)
+                taken = self._state.taken if self._state.step == "check" else None
+                kept = self._find(take_id)
+            if taken is not None and taken.id == take_id:
+                folder = self._folder / _UNANSWERED
+            elif kept is not None:
+                folder = self._place(kept.number)
+            else:
+                return {}
             paths = [path for path in sorted(folder.iterdir()) if path.suffix in (".mp4", ".jsonl")]
             return {path.name: path.open("rb") for path in paths}
 
@@ -258,7 +271,7 @@ class Recorder:
 class _Sources:
     def __init__(self) -> None:
         self._last: dict[str, tuple[float, int]] = {}
-        self._cameras: dict[CameraView, str] = {}
+        self._cameras: dict[CameraView, Picture] = {}
 
     def has_fresh_arms(self, samples: Mapping[str, PairSample | None], now: float) -> bool:
         oldest, uses = WORKSTATION_LIMITS.sample_max_age_s, WORKSTATION_LIMITS.sample_uses
@@ -273,7 +286,7 @@ class _Sources:
         oldest, uses = WORKSTATION_LIMITS.picture_max_age_s, WORKSTATION_LIMITS.picture_uses
         return all(
             view in pictures
-            and self._cameras.setdefault(view, pictures[view].camera) == pictures[view].camera
+            and self._cameras.setdefault(view, pictures[view]).source == pictures[view].source
             and self._is_fresh(view, pictures[view].at, now, oldest, uses)
             for view in views
         )

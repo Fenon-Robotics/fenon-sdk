@@ -74,8 +74,13 @@ def until(wanted: Callable[[], bool]) -> None:
     pytest.fail("Never happened.")
 
 
-def names(recorder: Recorder, number: int) -> list[str]:
-    files = recorder.files(number)
+def taken_id(recorder: Recorder) -> str:
+    taken = recorder.state.taken or recorder.takes[1][-1]
+    return taken.id
+
+
+def names(recorder: Recorder, take_id: str) -> list[str]:
+    files = recorder.files(take_id)
     for file in files.values():
         file.close()
     return sorted(files)
@@ -137,7 +142,7 @@ def test_a_kept_take_has_one_picture_per_line(recorder: Recorder, cameras: Camer
     recorder.stop()
     until(lambda: recorder.state.step == "check")
     assert recorder.takes[1] == []
-    recorder.answer(1, True)
+    recorder.answer(taken_id(recorder), True)
     [take] = recorder.takes[1]
     assert (take.number, take.worked, take.problem, take.task) == (1, True, None, "Move the cube")
     folder = tmp_path / "takes" / "take-001"
@@ -159,10 +164,11 @@ def test_a_camera_or_an_arm_that_stops_ends_the_take_and_says_why(
     feeds.frozen.add(SECOND)
     until(lambda: recorder.state.step == "check")
     assert recorder.state.problem == "camera"
-    recorder.answer(1, True)
+    recorder.answer(taken_id(recorder), True)
     assert recorder.takes[1][0].worked is False
+    old = cameras.pictures()["wrist"].at
     feeds.frozen.clear()
-    until(lambda: reading(cameras, SECOND).status == "live")
+    until(lambda: cameras.pictures()["wrist"].at > old)
     record(recorder, cameras, 0.2)
     bench.is_answering = False
     until(lambda: recorder.state.step == "check")
@@ -186,7 +192,7 @@ def test_a_frozen_picture_is_used_five_times_at_most(
     record(recorder, cameras, 0.2)
     feeds.frozen.add(FIRST)
     until(lambda: recorder.state.step == "check")
-    recorder.answer(1, False)
+    recorder.answer(taken_id(recorder), False)
     with av.open(str(tmp_path / "takes" / "take-001" / "scene.mp4")) as movie:
         pictures = [bytes(frame.planes[0]) for frame in movie.decode(video=0)]
     repeats = 0
@@ -199,10 +205,10 @@ def test_a_kept_take_can_be_marked_again(recorder: Recorder, cameras: Cameras, t
     record(recorder, cameras, 0.1)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
-    recorder.answer(1, True)
-    recorder.answer(1, False)
+    recorder.answer(taken_id(recorder), True)
+    recorder.answer(taken_id(recorder), False)
     assert recorder.takes[1][0].worked is False
-    recorder.answer(1, None)
+    recorder.answer(taken_id(recorder), None)
     assert len(recorder.takes[1]) == 1
     saved = json.loads((tmp_path / "takes" / "take-001" / "take.json").read_text())
     assert saved["worked"] is False
@@ -284,7 +290,7 @@ def test_a_take_thrown_away_leaves_nothing(recorder: Recorder, cameras: Cameras,
     record(recorder, cameras, 0.1)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
-    recorder.answer(1, None)
+    recorder.answer(taken_id(recorder), None)
     assert recorder.state.step == "idle"
     assert recorder.takes[1] == []
     assert list((tmp_path / "takes").iterdir()) == []
@@ -296,18 +302,19 @@ def test_takes_are_found_again_and_an_unanswered_one_is_not(
     record(recorder, cameras, 0.1)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
-    recorder.answer(1, False)
+    recorder.answer(taken_id(recorder), False)
     record(recorder, cameras, 0.1)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
     again = Recorder(bench, cameras.pictures, tmp_path / "takes")
-    assert names(recorder, 2)
+    assert names(recorder, taken_id(recorder))
     again.start()
     assert [(take.number, take.worked) for take in again.takes[1]] == [(1, False)]
-    assert names(again, 1) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
-    again.delete(1)
+    kept = again.takes[1][0].id
+    assert names(again, kept) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
+    again.delete(again.takes[1][0].id)
     assert again.takes[1] == []
-    assert names(again, 1) == []
+    assert names(again, kept) == []
 
 
 def test_a_take_that_could_not_be_deleted_stays_in_the_list(
@@ -319,23 +326,41 @@ def test_a_take_that_could_not_be_deleted_stays_in_the_list(
     taken = recorder.state.taken
     assert taken is not None
     assert taken.cameras == ["scene", "wrist"]
-    recorder.answer(1, True)
+    recorder.answer(taken_id(recorder), True)
 
     def refuse(*_: object) -> None:
         raise PermissionError
 
     monkeypatch.setattr("os.replace", refuse)
     with pytest.raises(PermissionError):
-        recorder.delete(1)
+        recorder.delete(recorder.takes[1][0].id)
     assert [take.number for take in recorder.takes[1]] == [1]
-    assert names(recorder, 1)
+    assert names(recorder, taken_id(recorder))
 
 
-def test_only_the_take_on_screen_can_be_answered(recorder: Recorder, cameras: Cameras):
+def test_only_the_very_take_a_page_means_is_answered_or_deleted(recorder: Recorder, cameras: Cameras):
     record(recorder, cameras, 0.1)
-    recorder.answer(1, True)
-    assert recorder.state.step == "recording"
     recorder.stop()
     until(lambda: recorder.state.step == "check")
-    recorder.answer(7, True)
+    recorder.answer("another", True)
     assert recorder.state.step == "check"
+    first = taken_id(recorder)
+    recorder.answer(first, True)
+    recorder.delete(first)
+    record(recorder, cameras, 0.1)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    second = taken_id(recorder)
+    recorder.answer(second, True)
+    recorder.delete(first)
+    assert [(take.number, take.id) for take in recorder.takes[1]] == [(1, second)]
+
+
+def test_a_full_project_says_so(recorder: Recorder, cameras: Cameras, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("fenon._workstation.takes.WORKSTATION_LIMITS", WorkstationLimits(takes_per_project=1))
+    assert not recorder.state.is_full
+    record(recorder, cameras, 0.1)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    recorder.answer(taken_id(recorder), True)
+    assert recorder.state.is_full

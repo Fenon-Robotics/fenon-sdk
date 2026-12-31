@@ -44,7 +44,10 @@ class Pair:
         self.arm = arm
         self.now = 100.0
         self.powered_up = 0
-        self.follower = Follower(MotorBus(arm), monotonic=lambda: self.now, before_power=self.note)
+        self.tried: set[int] = set()
+        self.follower = Follower(
+            MotorBus(arm), monotonic=lambda: self.now, before_pace=self.note, before_enable=self.tried.add
+        )
         self.may_move: Callable[[], bool] = lambda: True
 
     @classmethod
@@ -371,14 +374,14 @@ def test_an_arm_that_was_never_calibrated_cannot_follow():
     arm = arm_at()
     arm.registers[3].update({9: 0, 11: 4095})
     with pytest.raises(NotCalibratedError):
-        Follower(MotorBus(arm), monotonic=lambda: 0.0, before_power=lambda: None)
+        Follower(MotorBus(arm), monotonic=lambda: 0.0, before_pace=lambda: None, before_enable=lambda _: None)
 
 
 def test_a_motor_in_another_mode_cannot_follow():
     arm = arm_at()
     arm.registers[1][33] = 1
     with pytest.raises(NotCalibratedError):
-        Follower(MotorBus(arm), monotonic=lambda: 0.0, before_power=lambda: None)
+        Follower(MotorBus(arm), monotonic=lambda: 0.0, before_pace=lambda: None, before_enable=lambda _: None)
 
 
 def test_a_retry_of_switching_on_checks_the_joint_again():
@@ -572,3 +575,18 @@ def test_a_late_last_answer_ends_the_copying_too():
     pair.arm.before_write = late
     with pytest.raises(MotorSilentError, match="too slowly"):
         pair.step()
+
+
+def test_a_start_whose_speed_limit_was_refused_goes_no_further():
+    pair = Pair(arm_at())
+    asked: list[None] = []
+
+    def may_move() -> bool:
+        asked.append(None)
+        return not 3 <= len(asked) <= 5
+
+    pair.may_move = may_move
+    pair.step()
+    assert pair.follower.state.step == "lining_up"
+    assert not {address for _, address, _ in pair.arm.written} & {40, 42}
+    assert pair.tried == set()

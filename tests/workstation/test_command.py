@@ -294,12 +294,12 @@ def test_a_take_from_placing_the_arms_to_opening_its_files(tmp_path: Path):
             await tell("finish_take")
             state = await until(lambda state: state["recorder"]["step"] == "check")
             assert state["recorder"]["problem"] is None
-            await tell("answer_take", number=1, worked=True)
+            await tell("answer_take", take=state["recorder"]["taken"]["id"], worked=True)
             await until(lambda state: bool(takes))
             assert takes[0]["worked"] is True
-            await tell("open_take", number=1, request="request-1")
+            await tell("open_take", take=takes[0]["id"], request="request-1")
             await until(lambda state: len(files) == 2)
-            await tell("let_go", arm="PRETEND-2")
+            await tell("stop_arms")
             await until(lambda state: not state["pairs"] and not state["arms"][1]["motors_on"])
             assert "picture" in seen
             return files

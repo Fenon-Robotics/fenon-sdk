@@ -225,19 +225,23 @@ class Rig:
 
     def _reopen_what_is_on(self) -> None:
         until = self._monotonic() + WORKSTATION_LIMITS.reopen_at_end_s
-        while self.maybe_on() and self._monotonic() < until:
+        while self._unsettled() and self._monotonic() < until:
             present = self._boards.present()
             for board in present:
                 self._recognise(board, present)
-                if board.id in self.maybe_on():
+                if board.id in self._unsettled():
                     with suppress(OSError):
                         bus = MotorBus(self._boards.open(board))
                         try:
                             self._release_at_end(board.id, bus)
                         finally:
                             bus.close()
-            if self.maybe_on():
+            if self._unsettled():
                 time.sleep(WORKSTATION_LIMITS.release_period_s)
+
+    def _unsettled(self) -> set[str]:
+        with self._lock:
+            return self._tracked() | set(self._paces)
 
     def arms(self) -> list[ArmReading]:
         now = self._monotonic()
@@ -316,13 +320,20 @@ class Rig:
 
     def let_go(self, arm: str) -> None:
         with self._lock:
-            while arm not in self._seen and arm in self._renamed:
-                arm = self._renamed[arm]
+            if arm not in self._seen:
+                arm = self._renamed.get(arm, arm)
             if arm in self._known | self._switched_on:
                 self._releases.add(arm)
             for pair in [pair for pair in self._pairs if arm in (pair.leader, pair.follower)]:
                 pair.ended.set()
                 self._pairs.remove(pair)
+
+    def stop_all(self) -> None:
+        with self._lock:
+            powered = {reader.board.id for reader in self._readers.values() if reader.reading.motors_on}
+            arms = self._tracked() | powered | {pair.follower for pair in self._pairs}
+        for arm in arms:
+            self.let_go(arm)
 
     def maybe_on(self) -> list[str]:
         with self._lock:
@@ -369,9 +380,9 @@ class Rig:
             if pace is None or arm in self._switched_on:
                 return
         with suppress(MotorSilentError):
-            put_pace(bus, pace)
-            with self._lock:
-                self._paces.pop(arm, None)
+            if _is_so101(bus) and put_pace(bus, pace):
+                with self._lock:
+                    self._paces.pop(arm, None)
 
     def _take_over(self, reader: _Reader) -> None:
         for before in reader.before:
@@ -385,6 +396,9 @@ class Rig:
             if old is not None:
                 self._rename(old, board.id)
                 del self._seen[old]
+                for name, now in self._renamed.items():
+                    if now == old:
+                        self._renamed[name] = board.id
                 self._renamed[old] = board.id
             self._renamed.pop(board.id, None)
             self._seen[board.id] = board
@@ -419,14 +433,17 @@ class Rig:
                 elif pair.follower == arm and not pair.is_over:
                     pair.problem, pair.sample = "arm_lost", None
 
-    def _note_power(self, arm: str, bus: MotorBus) -> None:
+    def _note_pace(self, arm: str, bus: MotorBus) -> None:
         with self._lock:
             is_known = arm in self._paces
-        pace = None if is_known else read_pace(bus)
-        with self._lock:
-            self._switched_on.add(arm)
-            if pace is not None:
+        if not is_known:
+            pace = read_pace(bus)
+            with self._lock:
                 self._paces[arm] = pace
+
+    def _note_enable(self, arm: str, motor: int) -> None:
+        with self._lock:
+            self._partly_on.setdefault(arm, set()).add(motor)
 
     def _look_at_power(self, arm: str, bus: MotorBus) -> bool:
         if is_on(bus):
@@ -606,6 +623,7 @@ class Rig:
         with suppress(OSError):
             while self._has_power_to_drop(arm) and self._monotonic() < until:
                 self._release(arm, bus)
+            self._give_pace_back(arm, bus)
 
     def _read_arm(self, reader: _Reader, bus: MotorBus) -> None:
         ready = ArmReading(reader.board.id, reader.board.device, "ready")
@@ -715,12 +733,12 @@ class Rig:
             return
         pair.reader = reader
         follower: Follower | None = None
-        has_moved = False
-        with self._lock:
-            was_ours = arm in self._switched_on
         try:
             follower = Follower(
-                bus, monotonic=self._monotonic, before_power=lambda: self._note_power(arm, bus)
+                bus,
+                monotonic=self._monotonic,
+                before_pace=lambda: self._note_pace(arm, bus),
+                before_enable=lambda motor: self._note_enable(arm, motor),
             )
             pair.ranges = follower.ranges
             while is_wanted():
@@ -731,8 +749,11 @@ class Rig:
                 if state.reason == "page_gone" and pair.held.is_set():
                     state = replace(state, reason="asked")
                 is_moving = state.step in ("joining", "following")
-                has_moved = has_moved or is_moving
                 with self._lock:
+                    if is_moving:
+                        self._switched_on.add(arm)
+                    if is_moving or not follower.left_on:
+                        self._partly_on.pop(arm, None)
                     pair.state = state
                     pair.sample = PairSample(began, joints, dict(follower.goals)) if is_moving else None
                 self._report(reader, replace(ready, joints=joints, motors_on=is_moving or ready.motors_on))
@@ -747,10 +768,10 @@ class Rig:
         finally:
             with self._lock:
                 pair.sample = None
-                if follower is not None and follower.left_on:
+                if follower is not None and not follower.left_on:
+                    self._partly_on.pop(arm, None)
+                elif follower is not None:
                     self._partly_on[arm] = set(follower.left_on)
-                if not has_moved and not was_ours:
-                    self._switched_on.discard(arm)
                 if not pair.is_over:
                     pair.problem = "arm_lost"
 

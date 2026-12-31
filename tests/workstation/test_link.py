@@ -106,7 +106,14 @@ def test_the_console_sees_every_arm(tmp_path: Path):
             ],
             "pairs": [],
             "cameras": [],
-            "recorder": {"step": "idle", "number": None, "seconds": 0.0, "problem": None, "taken": None},
+            "recorder": {
+                "step": "idle",
+                "number": None,
+                "seconds": 0.0,
+                "problem": None,
+                "taken": None,
+                "is_full": False,
+            },
         }
 
     talk(tmp_path / "workstation.json", page)
@@ -226,12 +233,14 @@ class FollowingRig(StillRig):
     def follow(self, leader: str, follower: str, session: str, action: str) -> None:
         self.asked.append((leader, follower, session, action))
 
-    def let_go(self, arm: str) -> None:
-        self.asked.append(("let_go", arm))
+    def stop_all(self) -> None:
+        self.asked.append(("stop",))
 
 
 def test_only_the_page_that_started_a_session_keeps_it_going_but_any_page_can_let_go(tmp_path: Path):
     rig = FollowingRig()
+    Places(tmp_path / "w.json").put("A1", LEFT_LEADER)
+    Places(tmp_path / "w.json").put("B2", Place(side="left", role="follower"))
 
     async def ask(page: ClientConnection, session: str, action: str) -> None:
         request = {"type": "follow_arm", "leader": "A1", "follower": "B2", "session": session}
@@ -246,13 +255,13 @@ def test_only_the_page_that_started_a_session_keeps_it_going_but_any_page_can_le
                 await ask(other, "session-mine", "stay")
                 await ask(page, "session-mine", "stay")
             await asyncio.sleep(0.1)
-            await other.send(json.dumps({"type": "let_go", "arm": "B2"}))
+            await other.send(json.dumps({"type": "stop_arms"}))
             await asyncio.sleep(0.05)
             assert rig.asked == [
                 ("A1", "B2", "session-mine", "start"),
                 ("A1", "B2", "session-mine", "stay"),
                 ("A1", "B2", "session-mine", "leave"),
-                ("let_go", "B2"),
+                ("stop",),
             ]
 
     asyncio.run(run())
@@ -282,6 +291,34 @@ def test_arms_keep_their_places_while_one_copies_the_other(tmp_path: Path):
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
+def test_copying_starts_only_between_arms_placed_as_a_pair(tmp_path: Path):
+    rig, path = FollowingRig(), tmp_path / "w.json"
+    Places(path).put("A1", Place(side="left", role="follower"))
+    Places(path).put("B2", LEFT_LEADER)
+
+    async def run() -> None:
+        async with linked(rig, path).open(0) as port, console(port) as page:
+            pair = {"type": "follow_arm", "leader": "A1", "follower": "B2", "session": "session-1"}
+            for action in ("start", "stay"):
+                await page.send(json.dumps({**pair, "action": action}))
+            await page.send(json.dumps({"type": "stop_arms"}))
+            while not rig.asked:
+                await page.recv()
+        assert rig.asked == [("stop",)]
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_a_take_that_cannot_be_opened_says_so(tmp_path: Path):
+    async def page(port: int) -> None:
+        async with console(port) as socket:
+            await socket.send(json.dumps({"type": "open_take", "take": "gone", "request": "request-1"}))
+            while json.loads(await socket.recv()) != {"type": "take_failed", "request": "request-1"}:
+                pass
+
+    talk(tmp_path / "w.json", page)
+
+
 def test_letting_go_never_waits_for_the_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     rig, busy = FollowingRig(), Event()
     monkeypatch.setattr(Recorder, "answer", lambda *_: busy.wait(5))
@@ -290,12 +327,12 @@ def test_letting_go_never_waits_for_the_disk(tmp_path: Path, monkeypatch: pytest
     async def run() -> None:
         link = linked(rig, tmp_path / "w.json")
         async with link.open(0) as port, console(port) as page, console(port) as other:
-            await page.send(json.dumps({"type": "answer_take", "number": 1, "worked": True}))
+            await page.send(json.dumps({"type": "answer_take", "take": "take-1", "worked": True}))
             place = {"side": "middle", "role": "leader"}
             await other.send(json.dumps({"type": "place_arm", "arm": "A1", "place": place}))
-            await page.send(json.dumps({"type": "let_go", "arm": "B2"}))
+            await page.send(json.dumps({"type": "stop_arms"}))
             async with asyncio.timeout(1):
-                while ("let_go", "B2") not in rig.asked:
+                while ("stop",) not in rig.asked:
                     await page.recv()
                 while await placed(page, "A1") is None:
                     pass
@@ -351,7 +388,7 @@ def test_a_long_video_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.Monke
         async with connect(
             f"ws://127.0.0.1:{port}", origin=Origin(CONSOLE), proxy=None, max_size=None
         ) as socket:
-            await socket.send(json.dumps({"type": "open_take", "number": 1, "request": "request-1"}))
+            await socket.send(json.dumps({"type": "open_take", "take": "take-1", "request": "request-1"}))
             parts: list[bytes] = []
             more = True
             while more:

@@ -7,11 +7,12 @@ never does hears only ``State``, so an older page isn't confused. Pictures and a
 one line of JSON, then the bytes. The page may say where things stand (``PlaceArm``, ``PlaceCamera``),
 start, finish, answer, delete and open takes, and say four things more: ``ShowingArms``, which project's
 arms are on screen, which other open Console pages don't say; ``CalibrateArm``, the person's next step in a
-calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``LetGo``, to switch it off. A
-page names each attempt and each session; no other page can steer them. When the page goes away a
-calibration is cancelled, and a robot arm stops and holds. Any page may let an arm go.
+calibration; ``FollowArm``, that a robot arm may copy the one in hand; and ``StopArms``, to switch every arm
+that may be powered off. A page names each attempt and each session; no other page can steer them. When the
+page goes away a calibration is cancelled, and a robot arm stops and holds. Any page may stop the arms.
+Copying starts only between arms placed as a pair at that moment.
 
-Whatever touches the disk waits in a queue of its own for each page, so ``LetGo`` and ``FollowArm`` never
+Whatever touches the disk waits in a queue of its own for each page, so ``StopArms`` and ``FollowArm`` never
 wait behind it. An arm that is copying, or being copied, keeps its place until that has ended. A take's
 files are sent in parts, under the name the page gave its request.
 
@@ -127,6 +128,7 @@ class RecorderReport(BaseModel):
     seconds: float
     problem: TakeProblem | None
     taken: Take | None
+    is_full: bool
 
 
 class FollowArm(BaseModel):
@@ -171,7 +173,7 @@ class AnswerTake(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["answer_take"]
-    number: int
+    take: str
     worked: bool | None
 
 
@@ -179,20 +181,25 @@ class DeleteTake(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["delete_take"]
-    number: int
+    take: str
 
 
 class OpenTake(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["open_take"]
-    number: int
+    take: str
     request: str = Field(min_length=8, max_length=64)
 
 
 class TakeList(BaseModel):
     type: Literal["takes"] = "takes"
     takes: list[Take]
+
+
+class TakeFailed(BaseModel):
+    type: Literal["take_failed"] = "take_failed"
+    request: str
 
 
 class PictureHeader(BaseModel):
@@ -203,17 +210,15 @@ class PictureHeader(BaseModel):
 class TakeFileHeader(BaseModel):
     type: Literal["take_file"] = "take_file"
     request: str
-    number: int
     name: str
     left: int
     more: bool
 
 
-class LetGo(BaseModel):
+class StopArms(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["let_go"]
-    arm: str
+    type: Literal["stop_arms"]
 
 
 class CalibrateArm(BaseModel):
@@ -226,7 +231,7 @@ class CalibrateArm(BaseModel):
 
 
 _Chore = PlaceArm | PlaceCamera | AnswerTake | DeleteTake
-_NoWait = CalibrateArm | FollowArm | LetGo | ShowingArms | WatchBench | StartTake | FinishTake | OpenTake
+_NoWait = CalibrateArm | FollowArm | StopArms | ShowingArms | WatchBench | StartTake | FinishTake | OpenTake
 _PageMessage = _Chore | _NoWait
 _PAGE_MESSAGE: TypeAdapter[_PageMessage] = TypeAdapter(Annotated[_PageMessage, Field(discriminator="type")])
 
@@ -317,6 +322,8 @@ class ConsoleLink:
             max_size=WORKSTATION_LIMITS.max_message_bytes,
         ) as server:
             yield next(iter(server.sockets)).getsockname()[1]
+        if self._working:
+            await asyncio.wait(self._working, timeout=WORKSTATION_LIMITS.stop_timeout_s)
 
     async def _talk(self, page: ServerConnection) -> None:
         sending = asyncio.create_task(self._send_state(page))
@@ -358,11 +365,11 @@ class ConsoleLink:
                         self._recorder.record(request.task, self._following(), list(self._cameras.pictures()))
                     elif isinstance(request, FinishTake):
                         self._recorder.stop()
-                    elif isinstance(request, LetGo):
-                        self._rig.let_go(request.arm)
+                    elif isinstance(request, StopArms):
+                        self._rig.stop_all()
                     elif isinstance(request, FollowArm):
                         session = (request.leader, request.follower, request.session)
-                        if request.action == "start":
+                        if request.action == "start" and self._is_a_pair(request.leader, request.follower):
                             self._sessions.setdefault(session, page)
                         if self._sessions.get(session) is page:
                             self._rig.follow(*session, request.action)
@@ -395,28 +402,40 @@ class ConsoleLink:
                     await asyncio.to_thread(self._places.save)
                 case PlaceCamera(camera=camera, view=view):
                     await asyncio.to_thread(self._cameras.put, camera, view)
-                case AnswerTake(number=number, worked=worked):
+                case AnswerTake(take=take, worked=worked):
                     with suppress(OSError):
-                        await asyncio.to_thread(self._recorder.answer, number, worked)
-                case DeleteTake(number=number):
+                        await asyncio.to_thread(self._recorder.answer, take, worked)
+                case DeleteTake(take=take):
                     with suppress(OSError):
-                        await asyncio.to_thread(self._recorder.delete, number)
+                        await asyncio.to_thread(self._recorder.delete, take)
 
     async def _send_take(self, page: ServerConnection, take: OpenTake) -> None:
-        with suppress(ConnectionClosed, OSError):
-            files = await asyncio.to_thread(self._recorder.files, take.number)
+        with suppress(ConnectionClosed):
             try:
-                for left, (name, file) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
-                    more = True
-                    while more:
-                        data, more = await asyncio.to_thread(_part_of, file)
-                        header = TakeFileHeader(
-                            request=take.request, number=take.number, name=name, left=left, more=more
-                        )
-                        await page.send(_with_header(header, data))
-            finally:
-                for file in files.values():
-                    file.close()
+                files = await asyncio.to_thread(self._recorder.files, take.take)
+                await self._send_files(page, take.request, files)
+            except OSError:
+                files = {}
+            if not files:
+                await page.send(TakeFailed(request=take.request).model_dump_json())
+
+    async def _send_files(self, page: ServerConnection, request: str, files: dict[str, BinaryIO]) -> None:
+        try:
+            for left, (name, file) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
+                more = True
+                while more:
+                    data, more = await asyncio.to_thread(_part_of, file)
+                    header = TakeFileHeader(request=request, name=name, left=left, more=more)
+                    await page.send(_with_header(header, data))
+        finally:
+            for file in files.values():
+                file.close()
+
+    def _is_a_pair(self, leader: str, follower: str) -> bool:
+        lead, follow = self._places.of(leader), self._places.of(follower)
+        if lead is None or follow is None or lead.side != follow.side:
+            return False
+        return (lead.role, follow.role) == ("leader", "follower")
 
     def _following(self) -> list[TakeArm]:
         arms: list[TakeArm] = []

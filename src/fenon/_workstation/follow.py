@@ -96,10 +96,12 @@ def read_pace(bus: MotorBus) -> Pace:
     }
 
 
-def put_pace(bus: MotorBus, pace: Pace, may_write: Callable[[], bool] = lambda: True) -> None:
-    for motor, (acceleration, speed) in pace.items():
+def put_pace(bus: MotorBus, pace: Pace, may_write: Callable[[], bool] = lambda: True) -> bool:
+    return all(
         set_register(bus, motor, _ACCELERATION, 1, acceleration, may_write)
-        set_register(bus, motor, _GOAL_SPEED, 2, speed, may_write)
+        and set_register(bus, motor, _GOAL_SPEED, 2, speed, may_write)
+        for motor, (acceleration, speed) in pace.items()
+    )
 
 
 def switch_off(
@@ -132,12 +134,18 @@ def _nearest_turn(before: int, after: int) -> int:
 
 class Follower:
     def __init__(
-        self, bus: MotorBus, *, monotonic: Callable[[], float], before_power: Callable[[], None]
+        self,
+        bus: MotorBus,
+        *,
+        monotonic: Callable[[], float],
+        before_pace: Callable[[], None],
+        before_enable: Callable[[int], None],
     ) -> None:
         self._plain = bus
         self._bus = bus.strictly()
         self._monotonic = monotonic
-        self._before_power = before_power
+        self._before_pace = before_pace
+        self._before_enable = before_enable
         self._ranges = calibrated_ranges(self._bus)
         if any(self._bus.number(motor, _MODE, 1) != _POSITION_MODE for motor in SO101_JOINTS.values()):
             raise NotCalibratedError
@@ -209,10 +217,11 @@ class Follower:
             goal = self._goals[name] = self._bus.number(SO101_JOINTS[name], _GOAL_POSITION)
             return is_ready(name) and abs(self.joints[name] - goal) <= 2 * WORKSTATION_LIMITS.still_ticks
 
-        self._before_power()
+        self._before_pace()
         is_done = False
         try:
-            put_pace(self._bus, dict.fromkeys(SO101_JOINTS.values(), pace), may_move)
+            if not put_pace(self._bus, dict.fromkeys(SO101_JOINTS.values(), pace), may_move):
+                return False
             for name, motor in SO101_JOINTS.items():
                 if not self._aim(name, motor, lambda name=name: is_ready(name)):
                     return False
@@ -220,8 +229,8 @@ class Follower:
                 if motor in was_on:
                     continue
                 tried.add(motor)
-                set_register(self._bus, motor, TORQUE, 1, 1, lambda name=name: is_ready_at_goal(name))
-                if self._bus.number(motor, TORQUE, 1) != 1:
+                self._before_enable(motor)
+                if not set_register(self._bus, motor, TORQUE, 1, 1, lambda name=name: is_ready_at_goal(name)):
                     return False
             is_done = all(is_ready_at_goal(name) for name in SO101_JOINTS)
             return is_done

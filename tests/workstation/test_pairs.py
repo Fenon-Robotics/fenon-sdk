@@ -603,3 +603,59 @@ def test_letting_go_by_the_name_an_arm_had_a_moment_ago(bench: Bench, rig: Rig):
     until(rig, lambda: rig.maybe_on() == ["20-1"])
     rig.let_go("ROBOT")
     until(rig, lambda: not is_on(arm))
+
+
+def test_stopping_reaches_an_arm_the_page_has_not_heard_of_yet(bench: Bench, rig: Rig):
+    join(rig)
+    rig.stop_all()
+    until(rig, lambda: not is_on(bench.robot))
+    assert rig.pairs() == []
+    bench.hand.registers[2][40] = 1
+    bench.hand.silent = {1}
+    until(rig, lambda: [arm.status for arm in rig.arms()] == ["silent", "ready"])
+    bench.hand.silent = set()
+    until(rig, lambda: next(arm for arm in rig.arms() if arm.id == "HAND").motors_on)
+    rig.stop_all()
+    until(rig, lambda: not is_on(bench.hand))
+
+
+def test_ending_during_a_start_gives_the_speeds_back_and_drops_nothing(bench: Bench, rig: Rig):
+    arm = bench.robot
+    arm.registers[2].update({40: 1, 42: 2048, 46: 100})
+    waiting, going = Event(), Event()
+
+    def pause(motor: int, address: int) -> None:
+        if (motor, address) == (6, 46) and not waiting.is_set():
+            waiting.set()
+            going.wait(5)
+
+    arm.before_write = pause
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, waiting.is_set, stay="one")
+    rig._stop.set()
+    going.set()
+    rig.close()
+    assert arm.registers[2][40] == 1
+    assert [arm.registers[motor][46] for motor in SO101_JOINTS.values()] == [0, 100, 0, 0, 0, 0]
+
+
+def test_an_old_name_never_leads_to_the_twin_that_took_its_socket(bench: Bench, tmp_path: Path):
+    hand, arm = bench.hand, bench.robot
+    bench.arms = {Board("SAME", "/dev/b", "SAME"): arm}
+    rig = Rig(bench, calibrations=tmp_path)
+    rig.start()
+
+    def is_ready(*names: str) -> bool:
+        return names == tuple(found.id for found in rig.arms() if found.status == "ready")
+
+    until(rig, lambda: is_ready("SAME"))
+    for board in (Board("20-1", "/dev/b", "SAME"), Board("20-3", "/dev/c", "SAME")):
+        bench.arms = {board: arm}
+        until(rig, lambda board=board: is_ready(board.id))
+    bench.arms[Board("20-1", "/dev/b", "SAME")] = hand
+    until(rig, lambda: is_ready("20-1", "20-3"))
+    hand.registers[2][40] = arm.registers[2][40] = 1
+    rig.let_go("SAME")
+    until(rig, lambda: not is_on(arm))
+    assert is_on(hand)
+    rig.close()
