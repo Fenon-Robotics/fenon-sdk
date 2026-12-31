@@ -27,13 +27,13 @@ _SWAY_S = 4.0
 
 class PretendArm:
     _STORED: ClassVar[dict[int, int]] = {9: 2, 11: 2, 31: 2}
-    _LIVE: ClassVar[dict[int, int]] = {40: 1, 42: 2, 55: 1}
+    _LIVE: ClassVar[dict[int, int]] = {40: 1, 41: 1, 42: 2, 46: 2, 55: 1}
 
     def __init__(
         self, *, model: int = SO101_MODEL_NUMBER, monotonic: Callable[[], float] = time.monotonic
     ) -> None:
         self.model = model
-        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 33: 0, 40: 0, 42: 0, 55: 1}
+        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 33: 0, 40: 0, 41: 0, 42: 0, 46: 0, 55: 1}
         self.registers = {motor: dict(factory) for motor in SO101_JOINTS.values()}
         middle = TICKS_PER_TURN // 2
         self.gripper_range = (middle - _SWAY_TICKS, middle + _SWAY_TICKS)

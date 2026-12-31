@@ -107,6 +107,7 @@ def run_workstation(
                     said = lines
             finally:
                 opening.cancel()
+                await asyncio.to_thread(recorder.close)
 
     try:
         asyncio.run(run())
@@ -118,6 +119,7 @@ def run_workstation(
             ) from None
         raise
     finally:
-        recorder.close()
         cameras.close()
         rig.close()
+        for arm in rig.maybe_on():
+            say(f"Arm {arm} may still be switched on. Hold it, then switch its power off.")

@@ -36,16 +36,19 @@ def powered(arm: PretendArm) -> set[int]:
 class Pair:
     def __init__(self, arm: PretendArm) -> None:
         self.arm = arm
-        self.bus = MotorBus(arm)
-        self.follower = Follower(self.bus)
         self.now = 100.0
+        self.powered_up = 0
+        self.follower = Follower(MotorBus(arm), monotonic=lambda: self.now, before_power=self.note)
         self.may_move: Callable[[], bool] = lambda: True
+
+    def note(self) -> None:
+        assert powered(self.arm) == set()
+        self.powered_up += 1
 
     def step(self, *, age: float = 0.0, **hand: int) -> None:
         self.now += PERIOD
-        joints = {name: self.bus.position(motor) for name, motor in SO101_JOINTS.items()}
         lead = LeaderSample(self.now - age, {**MIDDLE, **hand}, (1000, 3096))
-        self.follower.step(self.now, joints, lead, self.may_move)
+        self.follower.step(self.follower.positions(), lambda: lead, self.may_move)
 
     def join(self) -> None:
         self.step()
@@ -86,6 +89,7 @@ def test_it_joins_slowly_and_never_faster_than_the_limit():
     assert goals(pair.arm)["shoulder_pan"] - before == round(fastest)
     fresh = Pair(arm_at(shoulder_pan=2200))
     fresh.step()
+    assert fresh.powered_up == 1
     fresh.step()
     assert 0 < 2200 - goals(fresh.arm)["shoulder_pan"] <= round(slowest) + 2
 
@@ -161,6 +165,75 @@ def test_an_arm_outside_its_range_is_not_switched_on():
     assert pair.arm.written == []
 
 
+def test_an_arm_just_outside_its_range_is_told_to_stay_at_its_end():
+    pair = Pair(arm_at(shoulder_lift=785))
+    pair.step(shoulder_lift=800)
+    assert pair.follower.state.step == "joining"
+    assert goals(pair.arm)["shoulder_lift"] == 800
+
+
+def test_a_hand_past_the_robots_range_does_not_count_as_lined_up():
+    pair = Pair(arm_at(shoulder_pan=3200))
+    pair.step(shoulder_pan=3500)
+    assert pair.follower.state.apart == ("shoulder_pan",)
+    assert pair.arm.written == []
+
+
+def test_the_motors_get_the_speed_limit_before_they_are_switched_on():
+    pair = Pair(arm_at())
+    pair.step()
+    limit = (WORKSTATION_LIMITS.motor_acceleration, WORKSTATION_LIMITS.motor_ticks_per_s)
+    kept = [(pair.arm.registers[motor][41], pair.arm.registers[motor][46]) for motor in SO101_JOINTS.values()]
+    assert kept == [limit] * 6
+    order = [address for _, address, _ in pair.arm.written]
+    assert max(at for at, address in enumerate(order) if address in (41, 46)) < order.index(40)
+
+
+def test_an_arm_moved_while_it_is_being_switched_on_goes_off_again():
+    pair = Pair(arm_at())
+
+    def nudge(motor: int, address: int) -> None:
+        if (motor, address) == (6, 42) and pair.arm.positions is not None:
+            pair.arm.positions = {**pair.arm.positions, 1: 2500}
+
+    pair.arm.before_write = nudge
+    pair.step()
+    assert pair.follower.state.step == "lining_up"
+    assert powered(pair.arm) == set()
+
+
+def test_a_hand_that_goes_quiet_while_it_is_being_switched_on_leaves_it_off():
+    pair = Pair(arm_at())
+
+    def wait(motor: int, address: int) -> None:
+        if (motor, address) == (6, 42):
+            pair.now += 0.25
+
+    pair.arm.before_write = wait
+    pair.step()
+    assert pair.follower.state.step == "lining_up"
+    assert powered(pair.arm) == set()
+
+
+def test_a_blocked_joint_is_never_told_to_go_far_from_where_it_is():
+    pair = Pair(arm_at())
+    pair.join()
+    blocked = dict(pair.follower.positions())
+    for _ in range(60):
+        pair.now += PERIOD
+        lead = LeaderSample(pair.now, {**MIDDLE, "shoulder_pan": 3200}, (1000, 3096))
+        pair.follower.step(blocked, lambda lead=lead: lead, pair.may_move)
+    assert goals(pair.arm)["shoulder_pan"] == 2048 + WORKSTATION_LIMITS.furthest_lead_ticks
+
+
+def test_a_fault_while_it_moves_stops_it():
+    pair = Pair(arm_at())
+    pair.join()
+    pair.arm.fault = 32
+    with pytest.raises(MotorSilentError):
+        pair.step()
+
+
 def test_a_stop_halfway_through_switching_on_leaves_every_motor_off():
     pair = Pair(arm_at())
     pair.may_move = lambda: len(powered(pair.arm)) < 3
@@ -189,6 +262,16 @@ def test_a_motor_with_a_fault_is_never_switched_on_but_can_be_switched_off():
     with pytest.raises(MotorSilentError):
         pair.step()
     assert powered(arm) == set()
+    arm.write_fault = 0
+
+    def fail_goals(motor: int, address: int) -> None:
+        arm.write_fault = 32 if address == 42 else 0
+
+    arm.before_write = fail_goals
+    with pytest.raises(MotorSilentError):
+        pair.step()
+    assert powered(arm) == set()
+    arm.before_write, arm.write_fault = None, 0
     arm.registers[2][40] = 1
     arm.fault = 32
     assert switch_off(MotorBus(arm))
@@ -199,11 +282,11 @@ def test_an_arm_that_was_never_calibrated_cannot_follow():
     arm = arm_at()
     arm.registers[3].update({9: 0, 11: 4095})
     with pytest.raises(NotCalibratedError):
-        Follower(MotorBus(arm))
+        Follower(MotorBus(arm), monotonic=lambda: 0.0, before_power=lambda: None)
 
 
 def test_a_motor_in_another_mode_cannot_follow():
     arm = arm_at()
     arm.registers[1][33] = 1
     with pytest.raises(NotCalibratedError):
-        Follower(MotorBus(arm))
+        Follower(MotorBus(arm), monotonic=lambda: 0.0, before_power=lambda: None)

@@ -1,11 +1,13 @@
 """Pictures from a USB camera, as small JPEGs for the page and as an MP4 with one picture per moment.
 
 The only module here that uses PyAV. A computer's cameras come from its own system (AVFoundation or V4L2);
-its screen isn't one of them. A camera is asked for 640x480 first, and pictures are made no wider than that.
+its screen isn't one of them, and on Linux neither are the extra nodes a camera has for its settings. A
+camera is asked for 640x480 first, and pictures are made no wider than that.
 """
 
 from __future__ import annotations
 
+import struct
 import sys
 from collections.abc import Iterable, Iterator
 from fractions import Fraction
@@ -27,6 +29,11 @@ Frame = VideoFrame
 _SYSTEM = {"darwin": "avfoundation", "linux": "v4l2"}
 _SCREEN = "Capture screen"
 _SIZES = ("640x480", "1280x720", None)
+_QUERY_CAPABILITY = 0x80685600
+_CAPABILITY_BYTES = 104
+_CAPABILITIES_AT = 84
+_HAS_OWN_CAPABILITIES = 0x80000000
+_VIDEO_CAPTURE = 0x00000001
 _TICK = Fraction(1, WORKSTATION_LIMITS.take_hz)
 
 
@@ -55,8 +62,28 @@ def cameras_here() -> list[tuple[str, str]]:
     return [
         (device.description, device.name)
         for device in found
-        if "video" in device.media_types and not device.description.startswith(_SCREEN)
+        if ("video" in device.media_types or (system == "v4l2" and _takes_pictures(device.name)))
+        and not device.description.startswith(_SCREEN)
     ]
+
+
+def _takes_pictures(device: str) -> bool:
+    if sys.platform != "linux":
+        return False
+    import fcntl
+
+    answer = bytearray(_CAPABILITY_BYTES)
+    try:
+        with open(device, "rb", buffering=0) as node:
+            fcntl.ioctl(node, _QUERY_CAPABILITY, answer)
+    except OSError:
+        return False
+    return can_capture(bytes(answer))
+
+
+def can_capture(answer: bytes) -> bool:
+    whole, own = struct.unpack_from("<II", answer, _CAPABILITIES_AT)
+    return bool((own if whole & _HAS_OWN_CAPABILITIES else whole) & _VIDEO_CAPTURE)
 
 
 def watch(address: str, stop: Event) -> Iterator[Frame]:

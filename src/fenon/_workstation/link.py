@@ -216,9 +216,9 @@ class CalibrateArm(BaseModel):
     action: CalibrationAction
 
 
-_TakeMessage = StartTake | FinishTake | AnswerTake | DeleteTake | OpenTake
+_TakeMessage = StartTake | FinishTake | AnswerTake | DeleteTake
 _ArmMessage = PlaceArm | CalibrateArm | FollowArm | LetGo
-_PageMessage = _ArmMessage | ShowingArms | PlaceCamera | WatchBench | _TakeMessage
+_PageMessage = _ArmMessage | ShowingArms | PlaceCamera | WatchBench | OpenTake | _TakeMessage
 _PAGE_MESSAGE: TypeAdapter[_PageMessage] = TypeAdapter(Annotated[_PageMessage, Field(discriminator="type")])
 
 
@@ -304,6 +304,7 @@ class ConsoleLink:
     async def _talk(self, page: ServerConnection) -> None:
         sending = asyncio.create_task(self._send_state(page))
         watching: asyncio.Task[None] | None = None
+        opening: asyncio.Task[None] | None = None
         try:
             with suppress(ConnectionClosed):
                 async for message in page:
@@ -326,8 +327,12 @@ class ConsoleLink:
                         watching = asyncio.create_task(self._send_bench(page)) if request.on else None
                     elif isinstance(request, PlaceCamera):
                         await asyncio.to_thread(self._cameras.put, request.camera, request.view)
+                    elif isinstance(request, OpenTake):
+                        if opening is not None:
+                            opening.cancel()
+                        opening = asyncio.create_task(self._send_take(page, request.number))
                     elif isinstance(request, _TakeMessage):
-                        await self._take(page, request)
+                        await self._take(request)
                     elif isinstance(request, LetGo):
                         self._rig.let_go(request.arm)
                     elif isinstance(request, FollowArm):
@@ -340,8 +345,9 @@ class ConsoleLink:
                         self.arms_shown.set()
         finally:
             sending.cancel()
-            if watching is not None:
-                watching.cancel()
+            for task in (watching, opening):
+                if task is not None:
+                    task.cancel()
             for attempt in [attempt for attempt, owner in self._attempts.items() if owner is page]:
                 self._rig.calibrate(*attempt, "cancel")
                 del self._attempts[attempt]
@@ -354,7 +360,7 @@ class ConsoleLink:
         if here or (request.place is None and self._places.of(request.arm) is not None):
             await asyncio.to_thread(self._places.put, request.arm, request.place)
 
-    async def _take(self, page: ServerConnection, request: _TakeMessage) -> None:
+    async def _take(self, request: _TakeMessage) -> None:
         match request:
             case StartTake(task=task):
                 self._recorder.record(task, self._following(), list(self._cameras.pictures()))
@@ -364,11 +370,13 @@ class ConsoleLink:
                 await asyncio.to_thread(self._recorder.answer, number, worked)
             case DeleteTake(number=number):
                 await asyncio.to_thread(self._recorder.delete, number)
-            case OpenTake(number=number):
-                files = await asyncio.to_thread(self._recorder.files, number)
-                for left, (name, path) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
-                    header = TakeFileHeader(number=number, name=name, left=left)
-                    await page.send(_with_header(header, await asyncio.to_thread(path.read_bytes)))
+
+    async def _send_take(self, page: ServerConnection, number: int) -> None:
+        with suppress(ConnectionClosed, OSError):
+            files = await asyncio.to_thread(self._recorder.files, number)
+            for left, (name, path) in zip(range(len(files) - 1, -1, -1), files.items(), strict=True):
+                header = TakeFileHeader(number=number, name=name, left=left)
+                await page.send(_with_header(header, await asyncio.to_thread(path.read_bytes)))
 
     def _following(self) -> list[TakeArm]:
         arms: list[TakeArm] = []

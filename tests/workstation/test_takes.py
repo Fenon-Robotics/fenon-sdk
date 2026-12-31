@@ -1,20 +1,24 @@
 """Cameras and takes: one picture and one reading per moment, no gap ever filled, and nothing kept unasked."""
 
 import json
+import struct
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from threading import Event
+from threading import enumerate as enumerate_threads
 
 import av
 import pytest
 
 from fenon._workstation import cameras as cameras_module
-from fenon._workstation.cameras import CameraReading, Cameras, Previews
+from fenon._workstation.cameras import CameraDevice, CameraReading, Cameras, Previews
 from fenon._workstation.config import WorkstationLimits
 from fenon._workstation.motors import SO101_JOINTS
 from fenon._workstation.pretend import PretendCameras
 from fenon._workstation.rig import PairSample
 from fenon._workstation.takes import Recorder, TakeArm
+from fenon._workstation.video import Frame, can_capture
 
 FIRST, SECOND = "Pretend camera#1", "Pretend camera#2"
 ARM = TakeArm(side="middle", follower="ROBOT", leader="HAND", ranges={"gripper": (2000, 3000)})
@@ -156,6 +160,79 @@ def test_a_camera_or_an_arm_that_stops_ends_the_take_and_says_why(
     bench.is_answering = False
     until(lambda: recorder.state.step == "check")
     assert (recorder.state.number, recorder.state.problem) == (2, "arm")
+
+
+def test_a_frozen_picture_is_used_five_times_at_most(
+    feeds: PretendCameras, recorder: Recorder, cameras: Cameras, tmp_path: Path
+):
+    record(recorder, cameras, 0.2)
+    feeds.frozen.add(FIRST)
+    until(lambda: recorder.state.step == "check")
+    recorder.answer(1, False)
+    with av.open(str(tmp_path / "takes" / "take-001" / "scene.mp4")) as movie:
+        pictures = [bytes(frame.planes[0]) for frame in movie.decode(video=0)]
+    repeats = 0
+    while repeats + 1 < len(pictures) and pictures[-1] == pictures[-2 - repeats]:
+        repeats += 1
+    assert repeats <= 5
+
+
+def test_a_kept_take_can_be_marked_again(recorder: Recorder, cameras: Cameras, tmp_path: Path):
+    record(recorder, cameras, 0.1)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    recorder.answer(1, True)
+    recorder.answer(1, False)
+    assert recorder.takes[1][0].worked is False
+    recorder.answer(1, None)
+    assert len(recorder.takes[1]) == 1
+    saved = json.loads((tmp_path / "takes" / "take-001" / "take.json").read_text())
+    assert saved["worked"] is False
+
+
+def test_asking_how_a_take_is_doing_never_waits_for_the_disk(recorder: Recorder, cameras: Cameras):
+    record(recorder, cameras, 0.1)
+    with recorder._disk:
+        began = time.monotonic()
+        assert recorder.state.step == "recording"
+        assert recorder.takes[1] == []
+        assert time.monotonic() - began < 0.1
+
+
+class StuckCameras(PretendCameras):
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = Event()
+
+    def pictures(self, camera: CameraDevice, stop: Event) -> Iterator[Frame]:
+        self.opened.append(camera.id)
+        self.release.wait(5)
+        yield from ()
+
+
+def test_a_camera_that_is_stuck_is_never_opened_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(cameras_module, "WORKSTATION_LIMITS", WorkstationLimits(camera_retry_s=0.02))
+    feeds = StuckCameras()
+    cameras = Cameras(feeds, tmp_path / "cameras.json")
+    cameras.start()
+    until(lambda: len(cameras.readings()) == 2)
+    for view in ("scene", None, "scene", None, "scene"):
+        cameras.put(FIRST, view)
+        time.sleep(0.03)
+    assert feeds.opened == [FIRST]
+    feeds.release.set()
+    until(lambda: len(feeds.opened) == 2)
+    cameras.close()
+    assert not [thread for thread in enumerate_threads() if thread.name.startswith("fenon-camera")]
+
+
+@pytest.mark.parametrize(
+    ("whole", "own", "is_camera"),
+    [(0x84A00001, 0x04200001, True), (0x84A00001, 0x04A00000, False), (0x00000001, 0, True)],
+)
+def test_on_linux_only_nodes_that_take_pictures_count(whole: int, own: int, is_camera: bool):
+    answer = bytes(84) + struct.pack("<II", whole, own) + bytes(12)
+    assert can_capture(answer) is is_camera
 
 
 def test_a_take_thrown_away_leaves_nothing(recorder: Recorder, cameras: Cameras, tmp_path: Path):

@@ -1,11 +1,15 @@
 """Takes: what the robot arms did, what they were told and what every camera saw, 30 times a second.
 
 A take is a folder on this computer: ``take.json``, ``signals.jsonl`` with one line per moment, and one MP4
-per camera with exactly one picture per line. Every moment has a fresh reading from each robot arm and a
-fresh picture from each camera, or the take ends there and says why; a gap is never filled with an old one.
+per camera with exactly one picture per line. A camera and an arm run on their own clocks, so a moment takes
+the latest reading of each: a picture at most a fifth of a second old and never the same one more than five
+times running, an arm's reading at most a tenth. When one can't keep that up, or this computer falls behind,
+the take ends there and says why.
+
 Positions are motor ticks, and ``take.json`` keeps each arm's calibrated ranges, so they can be turned into
 angles later. Until the person has said whether it worked, a take waits in ``unanswered``; one left there by
-an earlier run is thrown away by ``start``, which runs only once no other workstation can be.
+an earlier run is thrown away by ``start``, which runs only once no other workstation can be. Disk work has
+its own lock, so nobody asking for ``state`` or ``takes`` waits for it.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from .config import WORKSTATION_LIMITS
 from .rig import PairSample
 from .video import Movie
 
-TakeProblem = Literal["arm", "camera", "disk", "too_long"]
+TakeProblem = Literal["arm", "camera", "computer", "disk", "too_long"]
 RecorderStep = Literal["idle", "recording", "check"]
 _UNANSWERED = "unanswered"
 
@@ -80,6 +84,7 @@ class Recorder:
         self._folder = folder
         self._monotonic = monotonic
         self._lock = Lock()
+        self._disk = Lock()
         self._state = RecorderState()
         self._finish = Event()
         self._thread: Thread | None = None
@@ -87,9 +92,11 @@ class Recorder:
         self._changes = 0
 
     def start(self) -> None:
-        with self._lock:
+        with self._disk:
             shutil.rmtree(self._folder / _UNANSWERED, ignore_errors=True)
-            self._takes = {take.number: take for take in self._kept()}
+            takes = {take.number: take for take in self._kept()}
+        with self._lock:
+            self._takes = takes
             self._changes += 1
 
     @property
@@ -127,40 +134,59 @@ class Recorder:
         self._finish.set()
 
     def answer(self, number: int, worked: bool | None) -> None:
-        with self._lock:
-            if self._state.step != "check" or self._state.number != number:
-                return
-            unanswered = self._folder / _UNANSWERED
-            if worked is None or not self._state.seconds:
-                shutil.rmtree(unanswered, ignore_errors=True)
+        with self._disk:
+            with self._lock:
+                is_waiting = self._state.step == "check" and self._state.number == number
+                is_empty = not self._state.seconds
+                kept = self._takes.get(number)
+            if is_waiting and (worked is None or is_empty):
+                shutil.rmtree(self._folder / _UNANSWERED, ignore_errors=True)
+                take = None
+            elif is_waiting and worked is not None:
+                take = self._keep(number, worked)
+            elif kept is not None and worked is not None:
+                take = kept.model_copy(update={"worked": worked and kept.problem is None})
+                _write(self._place(number) / "take.json", take.model_dump_json(indent=2))
             else:
-                take = Take.model_validate_json((unanswered / "take.json").read_bytes())
-                take.worked = worked and take.problem is None
-                _write(unanswered / "take.json", take.model_dump_json(indent=2))
-                os.replace(unanswered, self._place(number))
-                self._takes[number] = take
-                self._changes += 1
-            self._state = RecorderState()
+                return
+            with self._lock:
+                if is_waiting:
+                    self._state = RecorderState()
+                if take is not None:
+                    self._takes = {**self._takes, number: take}
+                    self._changes += 1
+
+    def _keep(self, number: int, worked: bool) -> Take:
+        unanswered = self._folder / _UNANSWERED
+        take = Take.model_validate_json((unanswered / "take.json").read_bytes())
+        take.worked = worked and take.problem is None
+        _write(unanswered / "take.json", take.model_dump_json(indent=2))
+        os.replace(unanswered, self._place(number))
+        return take
 
     def delete(self, number: int) -> None:
-        with self._lock:
-            if number in self._takes:
-                shutil.rmtree(self._place(number), ignore_errors=True)
-                del self._takes[number]
+        with self._disk:
+            with self._lock:
+                if number not in self._takes:
+                    return
+            shutil.rmtree(self._place(number), ignore_errors=True)
+            with self._lock:
+                self._takes = {at: take for at, take in self._takes.items() if at != number}
                 self._changes += 1
 
     def files(self, number: int) -> dict[str, Path]:
-        with self._lock:
-            is_waiting = self._state.step == "check" and self._state.number == number
-            if not is_waiting and number not in self._takes:
-                return {}
+        with self._disk:
+            with self._lock:
+                is_waiting = self._state.step == "check" and self._state.number == number
+                if not is_waiting and number not in self._takes:
+                    return {}
             folder = self._folder / _UNANSWERED if is_waiting else self._place(number)
-        return {path.name: path for path in sorted(folder.iterdir()) if path.suffix in (".mp4", ".jsonl")}
+            return {path.name: path for path in sorted(folder.iterdir()) if path.suffix in (".mp4", ".jsonl")}
 
     def close(self) -> None:
         self._finish.set()
         if self._thread is not None:
-            self._thread.join(WORKSTATION_LIMITS.stop_timeout_s)
+            self._thread.join()
 
     def _place(self, number: int) -> Path:
         return self._folder / f"take-{number:03}"
@@ -186,6 +212,7 @@ class Recorder:
 
     def _write_moments(self, take: Take, folder: Path) -> tuple[int, TakeProblem | None]:
         videos: dict[CameraView, Movie] = {}
+        sources = _Sources()
         began, index, problem = self._monotonic(), 0, None
         try:
             with (folder / "signals.jsonl").open("w") as signals:
@@ -193,9 +220,14 @@ class Recorder:
                     now = self._monotonic()
                     samples = {arm.follower: self._bench.sample(arm.follower) for arm in take.arms}
                     pictures = self._pictures()
-                    problem = _missing(take, samples, pictures, now)
-                    if problem is None and index >= WORKSTATION_LIMITS.longest_take_s * take.hz:
+                    if index >= WORKSTATION_LIMITS.longest_take_s * take.hz:
                         problem = "too_long"
+                    elif (now - began) * take.hz - index > WORKSTATION_LIMITS.late_moments:
+                        problem = "computer"
+                    elif not sources.has_fresh_arms(samples, now):
+                        problem = "arm"
+                    elif not sources.has_fresh_pictures(take.cameras, pictures, now):
+                        problem = "camera"
                     if problem is not None:
                         break
                     for view in take.cameras:
@@ -214,18 +246,30 @@ class Recorder:
         return index, problem
 
 
-def _missing(
-    take: Take, samples: Mapping[str, PairSample | None], pictures: Mapping[CameraView, Picture], now: float
-) -> TakeProblem | None:
-    if any(
-        sample is None or now - sample.at > WORKSTATION_LIMITS.sample_max_age_s for sample in samples.values()
-    ):
-        return "arm"
-    for view in take.cameras:
-        picture = pictures.get(view)
-        if picture is None or now - picture.at > WORKSTATION_LIMITS.picture_max_age_s:
-            return "camera"
-    return None
+class _Sources:
+    def __init__(self) -> None:
+        self._last: dict[str, tuple[float, int]] = {}
+
+    def has_fresh_arms(self, samples: Mapping[str, PairSample | None], now: float) -> bool:
+        oldest, uses = WORKSTATION_LIMITS.sample_max_age_s, WORKSTATION_LIMITS.sample_uses
+        return all(
+            sample is not None and self._is_fresh(f"arm {arm}", sample.at, now, oldest, uses)
+            for arm, sample in samples.items()
+        )
+
+    def has_fresh_pictures(
+        self, views: list[CameraView], pictures: Mapping[CameraView, Picture], now: float
+    ) -> bool:
+        oldest, uses = WORKSTATION_LIMITS.picture_max_age_s, WORKSTATION_LIMITS.picture_uses
+        return all(
+            view in pictures and self._is_fresh(view, pictures[view].at, now, oldest, uses) for view in views
+        )
+
+    def _is_fresh(self, source: str, at: float, now: float, oldest: float, uses: int) -> bool:
+        last, used = self._last.get(source, (-1.0, 0))
+        used = used + 1 if last == at else 1
+        self._last[source] = at, used
+        return now - at <= oldest and used <= uses
 
 
 def _line(index: int, take: Take, samples: Mapping[str, PairSample | None]) -> str:

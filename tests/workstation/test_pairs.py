@@ -200,8 +200,93 @@ def test_ending_the_program_switches_the_robot_arm_off(bench: Bench, rig: Rig):
 def test_an_arm_plugged_back_in_is_still_switched_off_at_the_end(bench: Bench, rig: Rig):
     join(rig)
     arm = bench.arms.pop(ROBOT)
-    until(rig, lambda: all(found.id != "ROBOT" for found in rig.arms()))
+    until(rig, lambda: robot(rig).status == "silent")
     bench.arms[ROBOT] = arm
-    until(rig, lambda: any(found.id == "ROBOT" and found.motors_on for found in rig.arms()))
+    until(rig, lambda: robot(rig).status == "ready")
     rig.close()
     assert not is_on(arm)
+
+
+def test_stop_reaches_the_other_motors_when_one_is_silent(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.silent = {3}
+    until(rig, lambda: pair(rig).problem == "arm_lost", stay="one")
+    rig.let_go("ROBOT")
+    others = {1, 2, 4, 5, 6}
+    until(rig, lambda: not any(bench.robot.registers[motor][40] for motor in others))
+    assert robot(rig).motors_on
+    bench.robot.silent = set()
+    until(rig, lambda: not is_on(bench.robot) and not robot(rig).motors_on)
+
+
+def test_stop_pressed_while_unplugged_works_once_it_is_back(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(ROBOT)
+    until(rig, lambda: robot(rig).status == "silent" and pair(rig).problem == "arm_lost")
+    assert robot(rig).motors_on
+    rig.let_go("ROBOT")
+    bench.arms[ROBOT] = arm
+    until(rig, lambda: robot(rig).status == "ready" and not is_on(arm))
+    assert not robot(rig).motors_on
+
+
+def test_an_arm_plugged_back_in_never_moves_until_a_new_start(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(ROBOT)
+    until(rig, lambda: robot(rig).status == "silent", stay="one")
+    bench.hand.positions = {**STILL, 1: 2150}
+    arm.written.clear()
+    bench.arms[ROBOT] = arm
+    until(rig, lambda: robot(rig).status == "ready", stay="one")
+    for _ in range(30):
+        rig.follow("HAND", "ROBOT", "one", "stay")
+        time.sleep(0.005)
+    assert arm.written == []
+    assert pair(rig).problem == "arm_lost"
+    join(rig, "two")
+
+
+def test_an_arm_lost_halfway_through_switching_on_is_switched_off_in_the_end(bench: Bench, rig: Rig):
+    arm = bench.robot
+
+    def unplug(motor: int, address: int) -> None:
+        if (motor, address) == (2, 40):
+            arm.unplugged = True
+
+    arm.before_write = unplug
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: arm.unplugged, stay="one")
+    until(rig, lambda: pair(rig).problem == "arm_lost")
+    assert is_on(arm)
+    arm.before_write, arm.unplugged = None, False
+    until(rig, lambda: robot(rig).status == "ready")
+    rig.close()
+    assert not is_on(arm)
+    assert rig.maybe_on() == []
+
+
+def test_an_arm_that_could_not_be_switched_off_is_named(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.silent = {3}
+    until(rig, lambda: pair(rig).problem == "arm_lost", stay="one")
+    rig.close()
+    assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_a_start_needs_both_arms_here(bench: Bench, rig: Rig):
+    bench.hand.registers[1][40] = 1
+    arm = bench.arms.pop(ROBOT)
+    until(rig, lambda: [found.id for found in rig.arms()] == ["HAND"])
+    rig.follow("HAND", "ROBOT", "one", "start")
+    assert rig.pairs() == []
+    bench.arms[ROBOT] = arm
+    until(rig, lambda: [found.status for found in rig.arms()] == ["ready", "ready"])
+    assert bench.hand.registers[1][40] == 1
+
+
+def test_the_motors_get_their_own_speed_back(bench: Bench, rig: Rig):
+    bench.robot.registers[1][46] = 777
+    join(rig)
+    assert bench.robot.registers[1][46] == WorkstationLimits().motor_ticks_per_s
+    rig.let_go("ROBOT")
+    until(rig, lambda: not is_on(bench.robot) and bench.robot.registers[1][46] == 777)

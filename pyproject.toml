@@ -22,7 +22,7 @@ classifiers = [
 ]
 dependencies = [
     "aiortc>=1.15,<2",
-    "av>=14,<18",
+    "av>=17.1,<18",
     "httpx2>=2.14,<3",
     "libusb-package>=1.0.26,<2; sys_platform == 'darwin'",
     "pydantic>=2.10,<3",

@@ -96,6 +96,8 @@ class Cameras:
         self._lock = Lock()
         self._found: list[CameraDevice] = []
         self._open: dict[str, _Camera] = {}
+        self._leaving: list[_Camera] = []
+        self._saving = Lock()
         self._stop = Event()
         self._search: Thread | None = None
         try:
@@ -110,7 +112,7 @@ class Cameras:
     def close(self) -> None:
         self._stop.set()
         with self._lock:
-            cameras = list(self._open.values())
+            cameras = [*self._open.values(), *self._leaving]
             self._open.clear()
         for camera in cameras:
             camera.stop.set()
@@ -128,8 +130,9 @@ class Cameras:
                     del views[at]
             if view is not None:
                 views[view] = camera
-            self._save(views)
             self._views = views
+        with self._saving:
+            self._save(views)
         self._follow()
 
     def readings(self) -> list[CameraReading]:
@@ -193,9 +196,11 @@ class Cameras:
                 gone = name not in wanted or wanted[name].address != camera.device.address
                 if gone or (camera.thread is not None and not camera.thread.is_alive()):
                     camera.stop.set()
-                    del self._open[name]
+                    self._leaving.append(self._open.pop(name))
+            self._leaving = [camera for camera in self._leaving if camera.thread and camera.thread.is_alive()]
+            still_open = {camera.device.id for camera in self._leaving}
             for name, device in wanted.items():
-                if name not in self._open:
+                if name not in self._open and name not in still_open:
                     camera = self._open[name] = _Camera(device)
                     camera.thread = Thread(
                         target=self._read, args=(camera,), name=f"fenon-camera-{name}", daemon=True
