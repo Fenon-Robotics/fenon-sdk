@@ -189,7 +189,7 @@ class Rig:
         self._releases: set[str] = set()
         self._paces: dict[str, Pace] = {}
         self._partly_on: dict[str, set[int]] = {}
-        self._powered_boards: dict[str, Board] = {}
+        self._seen: dict[str, Board] = {}
         self._unfinished: set[str] = set()
         self._lock = Lock()
         self._scan = Lock()
@@ -198,6 +198,7 @@ class Rig:
 
     def start(self) -> None:
         self._look_for_unfinished()
+        Thread(target=self._records_loop, name="fenon-arm-records", daemon=True).start()
         for source in (self._boards, self._can):
             search = Thread(target=self._search_loop, args=(source,), name="fenon-arm-search", daemon=True)
             self._searches.append(search)
@@ -223,14 +224,8 @@ class Rig:
         until = self._monotonic() + WORKSTATION_LIMITS.reopen_at_end_s
         while self.maybe_on() and self._monotonic() < until:
             for board in self._boards.present():
-                with self._lock:
-                    known = [
-                        powered
-                        for arm, powered in self._powered_boards.items()
-                        if arm == board.id or (powered.device, powered.serial) == (board.device, board.serial)
-                    ]
-                for powered in known:
-                    self._rename(powered, board)
+                self._recognise(board)
+                if board.id in self.maybe_on():
                     with suppress(OSError):
                         bus = MotorBus(self._boards.open(board))
                         try:
@@ -246,7 +241,7 @@ class Rig:
             readings = {
                 reading.id: reading for reader in self._readers.values() for reading in reader.readings(now)
             }
-            for arm in self._switched_on | self._releases:
+            for arm in self._tracked():
                 reading = readings.get(arm) or ArmReading(arm, "", "silent")
                 readings[arm] = replace(reading, motors_on=True)
             for arm in self._unfinished_ids():
@@ -293,7 +288,10 @@ class Rig:
                     self._pairs.remove(pair)
                     pair = None
                 busy = {arm for other in self._pairs for arm in (other.leader, other.follower)}
-                is_free = not (busy | set(self._attempts) | self._releases) & {leader, follower}
+                is_free = not (busy | set(self._attempts) | self._releases | set(self._partly_on)) & {
+                    leader,
+                    follower,
+                }
                 here = {
                     reader.board.id
                     for reader in self._readers.values()
@@ -326,7 +324,10 @@ class Rig:
 
     def maybe_on(self) -> list[str]:
         with self._lock:
-            return sorted(self._switched_on)
+            return sorted(self._tracked())
+
+    def _tracked(self) -> set[str]:
+        return self._switched_on | self._releases | set(self._partly_on)
 
     def _has_power_to_drop(self, arm: str) -> bool:
         with self._lock:
@@ -358,7 +359,6 @@ class Rig:
             self._releases.discard(arm)
             self._switched_on.discard(arm)
             self._partly_on.pop(arm, None)
-            self._powered_boards.pop(arm, None)
         self._give_pace_back(arm, bus)
 
     def _give_pace_back(self, arm: str, bus: MotorBus) -> None:
@@ -374,23 +374,27 @@ class Rig:
     def _take_over(self, reader: _Reader) -> None:
         if reader.before is not None:
             reader.before.closed.wait()
-            self._rename(reader.before.board, reader.board)
+        if reader.board.kind == "so101":
+            self._recognise(reader.board)
 
-    def _rename(self, old: Board, new: Board) -> None:
-        if old.id == new.id or old.serial is None or old.serial != new.serial:
-            return
+    def _recognise(self, board: Board) -> None:
         with self._lock:
-            for arms in (self._switched_on, self._releases):
-                if old.id in arms:
-                    arms.discard(old.id)
-                    arms.add(new.id)
-            if old.id in self._paces:
-                self._paces[new.id] = self._paces.pop(old.id)
-            if old.id in self._partly_on:
-                self._partly_on[new.id] = self._partly_on.pop(old.id)
-            if old.id in self._powered_boards:
-                self._powered_boards[new.id] = replace(new)
-                del self._powered_boards[old.id]
+            place = board.device, board.serial
+            for old, seen in list(self._seen.items()):
+                if old != board.id and board.serial is not None and (seen.device, seen.serial) == place:
+                    self._rename(old, board.id)
+                    del self._seen[old]
+            self._seen[board.id] = board
+
+    def _rename(self, old: str, new: str) -> None:
+        for arms in (self._switched_on, self._releases):
+            if old in arms:
+                arms.discard(old)
+                arms.add(new)
+        if old in self._paces:
+            self._paces[new] = self._paces.pop(old)
+        if old in self._partly_on:
+            self._partly_on[new] = self._partly_on.pop(old)
 
     def _lose(self, arm: str) -> None:
         with self._lock:
@@ -400,14 +404,12 @@ class Rig:
                 elif pair.follower == arm and not pair.is_over:
                     pair.problem, pair.sample = "arm_lost", None
 
-    def _note_power(self, board: Board, bus: MotorBus) -> None:
-        arm = board.id
+    def _note_power(self, arm: str, bus: MotorBus) -> None:
         with self._lock:
             is_known = arm in self._paces
         pace = None if is_known else read_pace(bus)
         with self._lock:
             self._switched_on.add(arm)
-            self._powered_boards[arm] = board
             if pace is not None:
                 self._paces[arm] = pace
 
@@ -448,8 +450,11 @@ class Rig:
     def _search_loop(self, source: PresentBoards) -> None:
         while not self._stop.is_set():
             self._follow(source, {board.device: board for board in source.present()})
-            self._look_for_unfinished()
             self._stop.wait(WORKSTATION_LIMITS.search_period_s)
+
+    def _records_loop(self) -> None:
+        while not self._stop.wait(WORKSTATION_LIMITS.search_period_s):
+            self._look_for_unfinished()
 
     def _follow(self, source: PresentBoards, present: dict[str, Board]) -> None:
         with self._lock:
@@ -682,14 +687,16 @@ class Rig:
             with self._lock:
                 return None if pair.lost_leader.is_set() else pair.lead
 
-        if pair.reader is not None:
+        with self._lock:
+            is_left_on = arm in self._partly_on
+        if pair.reader is not None or is_left_on:
             pair.problem = "arm_lost"
             return
         pair.reader = reader
         follower: Follower | None = None
         try:
             follower = Follower(
-                bus, monotonic=self._monotonic, before_power=lambda: self._note_power(reader.board, bus)
+                bus, monotonic=self._monotonic, before_power=lambda: self._note_power(arm, bus)
             )
             pair.ranges = follower.ranges
             while is_wanted():
@@ -712,9 +719,6 @@ class Rig:
                 self._wait_for_next(reader, began)
         except NotCalibratedError:
             pair.problem = "not_calibrated"
-        except (MotorSilentError, OSError):
-            pair.problem = "arm_lost"
-            raise
         finally:
             with self._lock:
                 pair.sample = None

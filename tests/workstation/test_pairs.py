@@ -441,3 +441,79 @@ def test_letting_go_does_not_wait_for_calibration_records(
     until(rig, lambda: not is_on(bench.robot))
     assert not busy.is_set()
     busy.set()
+
+
+def test_nothing_starts_while_a_failed_start_is_still_being_undone(bench: Bench, rig: Rig):
+    arm = bench.robot
+
+    def fail(motor: int, address: int) -> None:
+        arm.write_fault = 32 if (motor, address) == (3, 40) and arm.registers[2][40] else 0
+        arm.ignore_next_write = (motor, address) == (2, 40) and arm.registers[2][40] == 1
+
+    arm.before_write = fail
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: bool(rig.pairs()) and pair(rig).problem == "arm_lost", stay="one")
+    assert arm.registers[2][40] == 1
+    rig.follow("HAND", "ROBOT", "two", "start")
+    time.sleep(0.05)
+    assert "two" not in [found.session for found in rig.pairs()]
+    arm.before_write, arm.write_fault, arm.ignore_next_write = None, 0, False
+    until(rig, lambda: not is_on(arm))
+    until(rig, lambda: robot(rig).status == "ready" and not robot(rig).motors_on)
+    join(rig, "three")
+    rig.follow("HAND", "ROBOT", "three", "hold")
+    until(rig, lambda: step(rig) == "holding")
+    time.sleep(0.05)
+    assert all(arm.registers[motor][40] for motor in SO101_JOINTS.values())
+
+
+def test_letting_go_reaches_an_arm_that_came_back_later_under_another_id(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(ROBOT)
+    until(rig, lambda: robot(rig).status == "silent")
+    rig.let_go("ROBOT")
+    time.sleep(0.1)
+    bench.arms[Board("20-1", ROBOT.device, ROBOT.serial)] = arm
+    until(rig, lambda: not is_on(arm))
+    until(rig, lambda: rig.maybe_on() == [])
+
+
+def test_an_arm_moved_to_another_socket_and_then_renamed_is_switched_off_at_the_end(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.arms.pop(ROBOT)
+    until(rig, lambda: robot(rig).status == "silent")
+    moved = Board("ROBOT", "/dev/other", ROBOT.serial)
+    bench.arms[moved] = arm
+    until(rig, lambda: robot(rig).status == "ready")
+    arm.unplugged = True
+    until(rig, lambda: robot(rig).status == "silent")
+    rig._stop.set()
+    del bench.arms[moved]
+    bench.arms[Board("20-1", "/dev/other", ROBOT.serial)] = arm
+    arm.unplugged = False
+    rig.close()
+    assert not is_on(arm)
+
+
+def test_a_slow_disk_never_delays_finding_an_arm_to_let_go(
+    bench: Bench, rig: Rig, monkeypatch: pytest.MonkeyPatch
+):
+    join(rig)
+    busy = Event()
+    monkeypatch.setattr(rig_module, "unfinished_arms", lambda _: busy.wait(5) and set())
+    time.sleep(0.05)
+    arm = bench.arms.pop(ROBOT)
+    until(rig, lambda: robot(rig).status == "silent")
+    rig.let_go("ROBOT")
+    bench.arms[Board("ROBOT", "/dev/other", ROBOT.serial)] = arm
+    until(rig, lambda: not is_on(arm))
+    assert not busy.is_set()
+    busy.set()
+
+
+def test_an_unanswered_let_go_is_named_even_for_an_arm_we_never_switched_on(bench: Bench, rig: Rig):
+    bench.robot.registers[4][40] = 1
+    bench.robot.silent = {4}
+    rig.let_go("ROBOT")
+    rig.close()
+    assert rig.maybe_on() == ["ROBOT"]

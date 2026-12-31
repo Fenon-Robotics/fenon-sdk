@@ -40,6 +40,7 @@ class PretendArm:
         self.positions: dict[int, int] | None = None
         self.offset_works = True
         self.before_write: Callable[[int, int], None] | None = None
+        self.before_read: Callable[[], object] | None = None
         self.lose_replies = 0
         self.ignore_next_write = False
         self.fault_once = False
@@ -98,6 +99,8 @@ class PretendArm:
         if motor in SO101_JOINTS.values() and motor not in self.silent:
             if instruction == 0x02:
                 [size] = values
+                if address == 56 and self.before_read is not None:
+                    self.before_read()
                 value = self.model if address == 3 else self._reported(motor) if address == 56 else None
                 stored = self.registers[motor][address] if value is None else value
                 fault, self.fault_once = self.fault or (32 if self.fault_once else 0), False

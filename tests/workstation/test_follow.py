@@ -490,3 +490,44 @@ def test_a_joint_forced_far_out_of_its_range_holds():
     pair.step(shoulder_pan=850)
     assert (pair.follower.state.step, pair.follower.state.reason) == ("holding", "forced")
     assert goals(pair.arm)["shoulder_pan"] == before
+
+
+def test_a_goal_that_changed_by_itself_is_found_before_a_second_try():
+    pair = Pair(arm_at())
+    refused: list[int] = []
+
+    def refuse(motor: int, address: int) -> None:
+        if (motor, address) == (1, 40) and not refused:
+            refused.append(motor)
+            pair.arm.ignore_next_write = True
+            pair.arm.registers[1][42] = 2548
+
+    pair.arm.before_write = refuse
+    pair.step()
+    assert (1, 40, 1) not in pair.arm.written
+    assert pair.follower.state.step == "lining_up"
+
+
+def test_no_goal_is_sent_once_a_round_has_taken_too_long():
+    pair = Pair(arm_at())
+    pair.join()
+    pair.arm.written.clear()
+    pair.arm.before_read = lambda: setattr(pair, "now", pair.now + 0.031)
+    with pytest.raises(MotorSilentError, match="too slowly"):
+        pair.step(wrist_roll=2300)
+    assert [motor for motor, _, _ in pair.arm.written] == [1, 2, 3, 4]
+
+
+def test_a_forced_wrist_is_only_said_to_hold_once_its_motor_agrees():
+    pair = Pair(arm_at(wrist_roll=3700))
+    for _ in range(60):
+        pair.step(wrist_roll=3790)
+    pair.arm.stuck = {5: 2}
+
+    def drop(motor: int, address: int) -> None:
+        pair.arm.ignore_next_write = (motor, address) == (5, 42)
+
+    pair.arm.before_write = drop
+    with pytest.raises(MotorSilentError):
+        pair.step(wrist_roll=3790)
+    assert pair.follower.state.step != "holding"

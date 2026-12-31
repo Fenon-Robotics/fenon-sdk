@@ -149,6 +149,7 @@ class Follower:
         self.left_on: set[int] = set()
         self._joined_at = 0.0
         self._stepped_at = 0.0
+        self._round_began = 0.0
         self.state = FollowState("lining_up")
 
     @property
@@ -205,10 +206,8 @@ class Follower:
             return lead is not None and self._is_near(name, at, lead) and may_move()
 
         def is_ready_at_goal(name: str) -> bool:
-            is_near = is_ready(name)
-            return (
-                is_near and abs(self.joints[name] - self._goals[name]) <= 2 * WORKSTATION_LIMITS.still_ticks
-            )
+            goal = self._goals[name] = self._bus.number(SO101_JOINTS[name], _GOAL_POSITION)
+            return is_ready(name) and abs(self.joints[name] - goal) <= 2 * WORKSTATION_LIMITS.still_ticks
 
         self._before_power()
         is_done = False
@@ -257,7 +256,7 @@ class Follower:
         slow, fast = WORKSTATION_LIMITS.join_ticks_per_s, WORKSTATION_LIMITS.follow_ticks_per_s
         since = min(now - self._stepped_at, WORKSTATION_LIMITS.longest_step_s)
         reach = round((slow + share * (fast - slow)) * since)
-        self._stepped_at = now
+        self._stepped_at = self._round_began = now
         for name, motor in SO101_JOINTS.items():
             for _ in range(WORKSTATION_LIMITS.read_attempts):
                 if not self._may_go_on(name, motor, leader, may_move):
@@ -268,8 +267,6 @@ class Follower:
                     break
             else:
                 raise MotorSilentError(f"Motor {motor} didn't confirm its goal.")
-            if self._monotonic() - now > WORKSTATION_LIMITS.longest_round_s:
-                raise MotorSilentError("The motors answer too slowly to be moved.")
         if share == 1.0:
             self.state = FollowState("following")
 
@@ -278,6 +275,8 @@ class Follower:
     ) -> bool:
         at = self.joints[name] = self._bus.position(motor)
         ahead = WORKSTATION_LIMITS.furthest_lead_ticks
+        if self._monotonic() - self._round_began > WORKSTATION_LIMITS.longest_round_s:
+            raise MotorSilentError("The motors answer too slowly to be moved.")
         if not may_move():
             self.state = FollowState("holding", "page_gone")
             return False
@@ -286,14 +285,23 @@ class Follower:
             self.state = FollowState("holding", "leader_lost")
             return False
         if name == _FREE_JOINT and abs(at - self._goals[name]) > TICKS_PER_TURN // 2:
-            self._send_goal(motor, at % TICKS_PER_TURN)
-            self._goals[name] = at % TICKS_PER_TURN
+            self._stay_here(name, motor)
             self.state = FollowState("holding", "forced")
             return False
         if abs(self._inside(name, at) - at) > ahead:
             self.state = FollowState("holding", "forced")
             return False
         return True
+
+    def _stay_here(self, name: str, motor: int) -> None:
+        for _ in range(WORKSTATION_LIMITS.read_attempts):
+            at = self.joints[name] = self._bus.position(motor)
+            self._send_goal(motor, at % TICKS_PER_TURN)
+            goal = self._bus.number(motor, _GOAL_POSITION)
+            if abs(goal - at % TICKS_PER_TURN) <= WORKSTATION_LIMITS.still_ticks:
+                self._goals[name] = goal
+                return
+        raise MotorSilentError(f"Motor {motor} didn't take its own position as its goal.")
 
     def _next_goal(self, name: str, reach: int) -> int:
         lead = self._lead
