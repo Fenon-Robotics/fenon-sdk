@@ -80,8 +80,13 @@ def test_the_workstation_imports_only_the_core_and_itself() -> None:
         assert outside == set(), (module, outside)
 
 
-def test_only_the_live_media_modules_import_aiortc_or_av() -> None:
-    media = {"fenon/_live/encoder.py", "fenon/_live/source.py", "fenon/_live/transport.py"}
+def test_only_the_media_modules_import_aiortc_or_av() -> None:
+    media = {
+        "fenon/_live/encoder.py",
+        "fenon/_live/source.py",
+        "fenon/_live/transport.py",
+        "fenon/_workstation/video.py",
+    }
     for module, imports in modules_under("fenon").items():
         third_party = {name for name in imports if name.split(".")[0] in ("aiortc", "av")}
         assert not third_party or module in media, (module, third_party)

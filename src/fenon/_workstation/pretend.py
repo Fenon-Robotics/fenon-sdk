@@ -10,13 +10,16 @@ from __future__ import annotations
 import math
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from threading import Event
 from typing import ClassVar
 
+from .cameras import CameraDevice, named
 from .can import CanLink, CanMessage
 from .motors import SO101_JOINTS, SO101_MODEL_NUMBER, TICKS_PER_TURN, BoardLink, checksum
 from .piper import PIPER_JOINTS
 from .ports import Board
+from .video import Frame
 
 _SWAY_TICKS = 300
 _SWAY_S = 4.0
@@ -24,20 +27,24 @@ _SWAY_S = 4.0
 
 class PretendArm:
     _STORED: ClassVar[dict[int, int]] = {9: 2, 11: 2, 31: 2}
-    _LIVE: ClassVar[dict[int, int]] = {40: 1, 55: 1}
+    _LIVE: ClassVar[dict[int, int]] = {40: 1, 41: 1, 42: 2, 46: 2, 55: 1}
 
     def __init__(
         self, *, model: int = SO101_MODEL_NUMBER, monotonic: Callable[[], float] = time.monotonic
     ) -> None:
         self.model = model
-        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 40: 1, 55: 1}
+        factory = {9: 0, 11: TICKS_PER_TURN - 1, 31: 0, 33: 0, 40: 0, 41: 0, 42: 0, 46: 0, 55: 1}
         self.registers = {motor: dict(factory) for motor in SO101_JOINTS.values()}
         middle = TICKS_PER_TURN // 2
         self.gripper_range = (middle - _SWAY_TICKS, middle + _SWAY_TICKS)
         self.positions: dict[int, int] | None = None
         self.offset_works = True
         self.before_write: Callable[[int, int], None] | None = None
+        self.before_read: Callable[[], object] | None = None
         self.lose_replies = 0
+        self.ignore_next_write = False
+        self.fault_once = False
+        self.stuck: dict[int, int] = {}
         self.fault = 0
         self.write_fault = 0
         self.broken_sign: int | None = None
@@ -57,6 +64,11 @@ class PretendArm:
     def gripper_range(self, ends: tuple[int, int]) -> None:
         self.registers[SO101_JOINTS["gripper"]].update({9: ends[0], 11: ends[1]})
 
+    def keep_as_calibrated(self) -> None:
+        for name, motor in SO101_JOINTS.items():
+            if name not in ("wrist_roll", "gripper"):
+                self.registers[motor].update({9: 800, 11: 3300})
+
     def _reported(self, motor: int) -> int:
         stored = self.registers[motor][31]
         offset = -(stored & 0x7FF) if stored & 0x800 else stored
@@ -65,6 +77,10 @@ class PretendArm:
         return (self._position(motor) - (offset if self.offset_works else -offset)) % TICKS_PER_TURN
 
     def _position(self, motor: int) -> int:
+        if motor in self.stuck:
+            return self.stuck[motor]
+        if self.registers[motor][40]:
+            return self.registers[motor][42]
         if self.positions is not None:
             return self.positions[motor]
         turn, phase = divmod(self._monotonic() / _SWAY_S, 1)
@@ -83,9 +99,12 @@ class PretendArm:
         if motor in SO101_JOINTS.values() and motor not in self.silent:
             if instruction == 0x02:
                 [size] = values
+                if address == 56 and self.before_read is not None:
+                    self.before_read()
                 value = self.model if address == 3 else self._reported(motor) if address == 56 else None
                 stored = self.registers[motor][address] if value is None else value
-                answer = bytes((motor, size + 2, self.fault)) + stored.to_bytes(size, "little")
+                fault, self.fault_once = self.fault or (32 if self.fault_once else 0), False
+                answer = bytes((motor, size + 2, fault)) + stored.to_bytes(size, "little")
             else:
                 if self.before_write is not None:
                     self.before_write(motor, address)
@@ -93,6 +112,9 @@ class PretendArm:
                         raise OSError("The board was unplugged.")
                     if motor in self.silent:
                         return len(data)
+                if self.ignore_next_write:
+                    self.ignore_next_write = False
+                    return len(data)
                 self._keep(motor, address, bytes(values))
                 if self.lose_replies:
                     self.lose_replies -= 1
@@ -129,7 +151,38 @@ class PretendBoards:
         return self.boards
 
     def open(self, board: Board) -> BoardLink:
-        return PretendArm()
+        arm = PretendArm()
+        arm.keep_as_calibrated()
+        return arm
+
+
+class PretendCameras:
+    def __init__(self, count: int = 2) -> None:
+        self.cameras = named([("Pretend camera", f"pretend-{n}") for n in range(1, count + 1)])
+        self.opened: list[str] = []
+        self.frozen: set[str] = set()
+
+    def present(self) -> list[CameraDevice]:
+        return list(self.cameras)
+
+    def pictures(self, camera: CameraDevice, stop: Event) -> Iterator[Frame]:
+        self.opened.append(camera.id)
+        colour = 90 + 60 * (len(self.opened) % 3)
+        while not stop.is_set():
+            if camera.id not in self.frozen:
+                yield _moving_bar(time.monotonic(), colour)
+            stop.wait(1 / 60)
+
+
+def _moving_bar(now: float, colour: int) -> Frame:
+    frame = Frame(320, 240, "yuv420p")
+    at = int(now / _SWAY_S % 1 * 280)
+    row = bytes(60 for _ in range(at)) + bytes(220 for _ in range(40)) + bytes(60 for _ in range(280 - at))
+    light, *tints = frame.planes
+    light.update(row.ljust(light.line_size, b"\0") * 240)
+    for tint in tints:
+        tint.update(bytes((colour,)) * tint.buffer_size)
+    return frame
 
 
 class PretendPiperPair:

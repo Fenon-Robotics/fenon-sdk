@@ -2,9 +2,9 @@
 
 Both makes share one packet format, register layout and model number (777), as Hiwonder's LeRobot fork
 declares, so one reader serves both. ``MotorBus`` only reads: it can't move an arm, switch its motors on or
-off, or change what they store. Only ``calibration.py`` builds a packet that writes. Positions are 0 to 4095
-ticks for a full turn, with bit 15 as the sign. LeRobot's calibration stores each joint's measured ends as
-the motor's position limits; a whole turn there means it never ran.
+off, or change what they store. Only ``writes.py`` and ``follow.py`` build packets that write. Positions are
+0 to 4095 ticks for a full turn, with bit 15 as the sign. LeRobot's calibration stores each joint's measured
+ends as the motor's position limits; a whole turn there means it never ran.
 """
 
 from __future__ import annotations
@@ -41,6 +41,10 @@ class BoardLink(Protocol):
 
 
 class MotorSilentError(Exception):
+    pass
+
+
+class MotorFaultError(MotorSilentError):
     pass
 
 
@@ -83,6 +87,8 @@ class MotorBus:
             data = reply_data(reply, motor, size, sound=self._sound)
             if data is not None:
                 return int.from_bytes(data, "little")
+            if reply_data(reply, motor, size) is not None:
+                raise MotorFaultError(f"Motor {motor} reported a fault.")
         raise MotorSilentError(f"Motor {motor} didn't answer.")
 
     def model_number(self, motor: int) -> int:

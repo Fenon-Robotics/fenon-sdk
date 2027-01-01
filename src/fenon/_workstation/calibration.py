@@ -1,4 +1,4 @@
-"""Calibrates one SO-101 arm in LeRobot's steps, and is the only code here that writes to a motor.
+"""Calibrates one SO-101 arm in LeRobot's steps, and is the only code here that changes what a motor stores.
 
 The person holds the arm in its middle pose, then moves each joint from end to end. Everything is worked out
 from readings, so nothing the motors store changes before ``save``; until then they are only switched off,
@@ -26,17 +26,16 @@ from typing import Literal
 from urllib.parse import quote, unquote
 
 from .config import WORKSTATION_LIMITS
-from .motors import SO101_JOINTS, TICKS_PER_TURN, MotorBus, MotorSilentError, packet, reply_data
+from .motors import SO101_JOINTS, TICKS_PER_TURN, MotorBus, MotorSilentError
+from .writes import TORQUE, set_register
 
 FULL_TURN_JOINT = "wrist_roll"
 _MIDDLE = TICKS_PER_TURN // 2 - 1
 _LAST = TICKS_PER_TURN - 1
 
-_WRITE = 0x03
 _MIN_POSITION = 9
 _MAX_POSITION = 11
 _HOMING_OFFSET = 31
-_TORQUE = 40
 _LOCK = 55
 _OFFSET_SIGN = 1 << 11
 _FURTHEST_OFFSET = _OFFSET_SIGN - 1
@@ -70,18 +69,10 @@ class CalibrationBus:
     def _set(
         self, motor: int, address: int, size: int, value: int, may_write: Callable[[], bool] = lambda: True
     ) -> None:
-        for _ in range(WORKSTATION_LIMITS.read_attempts):
-            if not may_write():
-                return
-            reply = self._bus.exchange(packet(motor, _WRITE, address, value.to_bytes(size, "little")), 6)
-            if reply_data(reply, motor, 0) is not None and reply_data(reply, motor, 0, sound=True) is None:
-                raise MotorSilentError(f"Motor {motor} reported a fault.")
-            if self._bus.number(motor, address, size) == value:
-                return
-        raise MotorSilentError(f"Motor {motor} didn't keep {value} at {address}.")
+        set_register(self._bus, motor, address, size, value, may_write)
 
     def release(self, motor: int, may_write: Callable[[], bool] = lambda: True) -> None:
-        self._set(motor, _TORQUE, 1, 0, may_write)
+        self._set(motor, TORQUE, 1, 0, may_write)
 
     def read(self, motor: int) -> JointCalibration:
         offset = self._bus.number(motor, _HOMING_OFFSET)

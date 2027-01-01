@@ -1,5 +1,47 @@
 # Decisions
 
+## 2026-12-31 A robot arm copies the arm in hand, and takes are recorded on the person's computer
+
+Decision: from the Console, a robot arm may copy the arm a person holds, and what both do is recorded with up to
+five USB cameras. The follow rules are SO101-Studio's, made stricter:
+
+- Motors stay off until every joint agrees within 200 ticks (18 degrees) and the robot arm is inside its calibrated
+  range. Each motor is told to stay where it is, and is checked again just before it switches on.
+- It speeds up over 1.5 s, to 1800 ticks a second at most. The motors get a limit of their own (2000), put back
+  afterwards, and a goal never runs more than 300 ticks ahead of its joint, so a blocked arm doesn't snap free.
+- It stops and holds when the page goes quiet for 2 s, closes, or the arm in hand stops answering for 0.2 s. It never
+  starts again by itself, and an unplug always ends it.
+- Each joint is read, then told its next goal, and its answer is checked for a fault before the next joint. The wrist roll
+  keeps 300 ticks clear of its encoder's zero, where a motor would go back the long way round; pushed across it anyway,
+  it holds where it is.
+- Copying starts only between two arms placed as a pair at that moment, with a picture from every placed camera until
+  the motors are on. Losing one, or the page, before that ends the start for good, so the motors never come on by
+  themselves when the picture is back. A write that wasn't allowed ends the start.
+- Stopping works from any page at any moment, for every arm that may be powered: it tries every motor even when one is silent, and is remembered for an
+  arm that is unplugged. Ending the program switches off every arm it switched on before
+  it waits for anything else, or names the ones it couldn't. An arm something else switched on, before the
+  start or while it lines up, never starts copying, and stays on at the end, since nobody asked us to drop it: the terminal says so while it runs and names it at
+  the end. Stop arms switches it off, and then it can start.
+
+A take has 30 moments a second. An arm and a camera run on their own clocks, so each moment takes the latest reading of
+each, at most 0.2 s old and never the same one more than five times running. When one can't keep that up the take ends there and says why. Takes are folders in `~/Fenon/Takes/<project>`:
+motor ticks with the arm's calibrated ranges, and one MP4 per camera.
+
+Why: training needs what the robot did, what it was told and what the cameras saw at the same moment. Holding, not
+letting go, is the safe answer to a lost page or cable, because a raised arm drops when its motors switch off. Unlike
+Studio, the grippers are matched by how far each is open, since the handle and the jaw turn over different ranges, and
+the wrist roll waits at its end instead of turning back a whole turn. PyAV is now 17.1 or newer: the first version that
+can list a computer's cameras.
+
+Rejected alternatives: cameras through the browser, whose pictures come on another clock and which a hidden tab slows
+down; OpenCV, a second video library beside PyAV; a new picture for every moment, which no USB camera can promise;
+LeRobot's own file format on disk, which needs pyarrow (about 40 MB) on every computer, when the export for training
+can write it.
+
+Risks: not yet tried on real arms or a real camera. If the program is killed rather than ended, the motors stay on in
+their last pose until someone lets the arm go. Two cameras of the same model are told apart only by the order the
+computer lists them, so the person has to check the pictures.
+
 ## 2026-11-26 CLI device sessions
 
 The CLI keeps the credential issued by the device grant in the user's private configuration file. The console
