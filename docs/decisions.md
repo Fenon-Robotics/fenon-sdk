@@ -22,6 +22,10 @@ five USB cameras. The follow rules are SO101-Studio's, made stricter:
   it waits for anything else, or names the ones it couldn't. An arm something else switched on, before the
   start or while it lines up, never starts copying, and stays on at the end, since nobody asked us to drop it: the terminal says so while it runs and names it at
   the end. Stop arms switches it off, and then it can start.
+  The program knows this joint by joint: one seen off is no longer ours, so if something else switches it back on, it
+  keeps its goal and its power while the others are switched off.
+- Stop, the page and the cameras are asked last, right before each joint is told anything, and a start that is over tells
+  neither of its two arms anything more.
 
 A take has 30 moments a second. An arm and a camera run on their own clocks, so each moment takes the latest reading of
 each, at most 0.2 s old and never the same one more than five times running. When one can't keep that up the take ends there and says why. Takes are folders in `~/Fenon/Takes/<project>`:

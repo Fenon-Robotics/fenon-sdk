@@ -823,3 +823,57 @@ def test_an_arm_something_else_switches_on_while_it_lines_up_is_not_taken_over(b
     assert bench.robot.registers[4][40] == 1
     assert bench.robot.written == []
     assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_only_our_own_joints_are_switched_off_at_the_end(bench: Bench, rig: Rig):
+    join(rig)
+    rig.follow("HAND", "ROBOT", "one", "hold")
+    until(rig, lambda: step(rig) == "holding")
+    bench.hand.positions = {**STILL, 1: 2600}
+    rig.follow("HAND", "ROBOT", "two", "start")
+    until(rig, lambda: step(rig) == "lining_up", stay="two")
+    bench.robot.positions = dict(STILL)
+    bench.robot.registers[4][40] = 0
+    ends = time.monotonic() + 0.1
+    until(rig, lambda: time.monotonic() > ends, stay="two")
+    bench.robot.registers[4].update({40: 1, 42: 2000})
+    until(rig, lambda: rig.pairs() == [] and robot(rig).stays_on, stay="two")
+    rig.follow("HAND", "ROBOT", "three", "start")
+    assert rig.pairs() == []
+    rig.close()
+    assert [motor for motor in STILL if bench.robot.registers[motor][40]] == [4]
+    assert bench.robot.registers[4][42] == 2000
+    assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_stop_arms_switches_off_joints_that_are_not_ours_too(bench: Bench, rig: Rig):
+    join(rig)
+    rig.follow("HAND", "ROBOT", "one", "hold")
+    until(rig, lambda: step(rig) == "holding")
+    bench.robot.registers[4][40] = 0
+    time.sleep(0.1)
+    bench.robot.registers[4][40] = 1
+    until(rig, lambda: robot(rig).stays_on)
+    rig.stop_all()
+    until(rig, lambda: not is_on(bench.robot) and rig.maybe_on() == [])
+    join(rig, "two")
+
+
+def test_the_arm_in_hand_is_left_alone_once_the_start_is_called_off(bench: Bench, rig: Rig):
+    has_picture = Event()
+    has_picture.set()
+    for motor in (2, 5):
+        bench.hand.registers[motor][40] = 1
+
+    def lose(motor: int, address: int) -> None:
+        if (motor, address) == (2, 40):
+            has_picture.clear()
+            ends = time.monotonic() + 2
+            while rig.pairs() and time.monotonic() < ends:
+                time.sleep(0.002)
+
+    bench.hand.before_write = lose
+    rig.follow("HAND", "ROBOT", "one", "start", has_picture.is_set)
+    until(rig, lambda: rig.pairs() == [], stay="one")
+    time.sleep(0.05)
+    assert bench.hand.registers[5][40] == 1
