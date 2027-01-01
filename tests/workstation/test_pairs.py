@@ -753,17 +753,73 @@ def test_an_arm_that_went_off_by_itself_no_longer_counts_as_on(bench: Bench, tmp
     assert rig.maybe_on() == []
 
 
-def test_the_motors_stay_off_while_a_camera_has_no_picture(bench: Bench, rig: Rig):
+@pytest.mark.parametrize("lost_while", ["apart", "switching on"])
+def test_a_camera_lost_before_the_motors_are_on_ends_the_start_for_good(
+    bench: Bench, rig: Rig, lost_while: str
+):
     has_picture = Event()
+    has_picture.set()
+    arm = bench.robot
+
+    def lose(motor: int, address: int) -> None:
+        if (motor, address) == (3, 40) and lost_while == "switching on":
+            has_picture.clear()
+
+    arm.before_write = lose
+    if lost_while == "apart":
+        bench.hand.positions = {**STILL, 1: 2600}
     rig.follow("HAND", "ROBOT", "one", "start", has_picture.is_set)
-    until(rig, lambda: step(rig) == "lining_up", stay="one")
-    ends = time.monotonic() + 0.1
+    if lost_while == "apart":
+        until(rig, lambda: step(rig) == "lining_up", stay="one")
+        has_picture.clear()
+    until(rig, lambda: rig.pairs() == [] and not has_picture.is_set() and not is_on(arm), stay="one")
+    arm.before_write = None
+    bench.hand.positions = dict(STILL)
+    has_picture.set()
+    until(rig, lambda: rig.maybe_on() == [], stay="one")
+    written = [write for write in arm.written if write[1:] == (40, 1)]
+    ends = time.monotonic() + 0.3
     while time.monotonic() < ends:
         rig.follow("HAND", "ROBOT", "one", "stay")
         time.sleep(0.002)
-    assert bench.robot.written == []
+    assert [write for write in arm.written if write[1:] == (40, 1)] == written
+    assert not is_on(arm)
+    join(rig, "two")
+
+
+def test_a_picture_lost_for_an_instant_while_switching_on_still_ends_the_start(bench: Bench, rig: Rig):
+    answers: list[bool] = []
+    arm = bench.robot
+
+    def has_picture() -> bool:
+        answers.append(not (arm.registers[2][40] and False not in answers))
+        return answers[-1]
+
+    rig.follow("HAND", "ROBOT", "one", "start", has_picture)
+    until(rig, lambda: rig.pairs() == [], stay="one")
+    assert False in answers
+    time.sleep(0.1)
+    assert not is_on(arm)
+
+
+def test_a_camera_lost_once_it_copies_does_not_stop_it(bench: Bench, rig: Rig):
+    has_picture = Event()
     has_picture.set()
+    rig.follow("HAND", "ROBOT", "one", "start", has_picture.is_set)
     until(rig, lambda: step(rig) == "following", stay="one")
     has_picture.clear()
     time.sleep(0.05)
     assert step(rig) == "following"
+
+
+def test_an_arm_something_else_switches_on_while_it_lines_up_is_not_taken_over(bench: Bench, rig: Rig):
+    bench.hand.positions = {**STILL, 1: 2600}
+    rig.follow("HAND", "ROBOT", "one", "start")
+    until(rig, lambda: step(rig) == "lining_up", stay="one")
+    bench.robot.registers[4].update({40: 1, 42: 2048})
+    bench.hand.positions = dict(STILL)
+    until(rig, lambda: rig.pairs() == [] and robot(rig).stays_on, stay="one")
+    rig.close()
+    assert bench.robot.registers[4][40] == 1
+    assert bench.robot.written == []
+    assert rig.maybe_on() == ["ROBOT"]

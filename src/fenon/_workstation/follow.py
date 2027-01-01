@@ -5,7 +5,8 @@ the two arms agrees within ``line_up_ticks`` (about 18 degrees) and the robot ar
 range. Each motor is told to stay where it is. Just before it switches on it is read again and has to pass
 the same checks, with the arm in hand and the page still answering. If one doesn't, the motors this attempt
 switched on go off again, and an arm that was already holding itself up goes on holding. ``left_on`` names
-the ones that couldn't be confirmed.
+the ones that couldn't be confirmed. Only an arm this program switched on (``is_ours``) may have motors on
+before: any other one ends the attempt with ``AlreadyOnError``, up to the moment before each motor's turn.
 
 From there its goal walks towards the arm in hand at a limited speed, slowly for the first ``join_s``. The
 motors get the same limit themselves (``Pace``), and a goal never gets further than ``furthest_lead_ticks``
@@ -60,6 +61,10 @@ _FREE_JOINT = "wrist_roll"
 
 
 class NotCalibratedError(Exception):
+    pass
+
+
+class AlreadyOnError(Exception):
     pass
 
 
@@ -149,12 +154,14 @@ class Follower:
         monotonic: Callable[[], float],
         before_pace: Callable[[], None],
         before_enable: Callable[[int], None],
+        is_ours: bool = False,
     ) -> None:
         self._plain = bus
         self._bus = bus.strictly()
         self._monotonic = monotonic
         self._before_pace = before_pace
         self._before_enable = before_enable
+        self._is_ours = is_ours
         self._ranges = calibrated_ranges(self._bus)
         if any(self._bus.number(motor, _MODE, 1) != _POSITION_MODE for motor in SO101_JOINTS.values()):
             raise NotCalibratedError
@@ -215,6 +222,8 @@ class Follower:
     def _switch_on(self, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]) -> bool:
         pace = WORKSTATION_LIMITS.motor_acceleration, WORKSTATION_LIMITS.motor_ticks_per_s
         was_on = {motor for motor in SO101_JOINTS.values() if self._bus.number(motor, TORQUE, 1)}
+        if was_on and not self._is_ours:
+            raise AlreadyOnError
         tried: set[int] = set()
 
         def is_ready(name: str) -> bool:
@@ -225,6 +234,16 @@ class Follower:
         def is_ready_at_goal(name: str) -> bool:
             goal = self._goals[name] = self._bus.number(SO101_JOINTS[name], _GOAL_POSITION)
             return is_ready(name) and abs(self.joints[name] - goal) <= 2 * WORKSTATION_LIMITS.still_ticks
+
+        def may_enable(name: str, motor: int) -> bool:
+            if not is_ready_at_goal(name):
+                return False
+            if motor not in tried:
+                if self._bus.number(motor, TORQUE, 1):
+                    raise AlreadyOnError
+                tried.add(motor)
+                self._before_enable(motor)
+            return True
 
         self._before_pace()
         is_done = False
@@ -237,9 +256,9 @@ class Follower:
             for name, motor in SO101_JOINTS.items():
                 if motor in was_on:
                     continue
-                tried.add(motor)
-                self._before_enable(motor)
-                if not set_register(self._bus, motor, TORQUE, 1, 1, lambda name=name: is_ready_at_goal(name)):
+                if not set_register(
+                    self._bus, motor, TORQUE, 1, 1, lambda name=name, motor=motor: may_enable(name, motor)
+                ):
                     return False
             is_done = all(is_ready_at_goal(name) for name in SO101_JOINTS)
             return is_done

@@ -390,10 +390,13 @@ def test_every_opening_of_a_camera_is_its_own(feeds: PretendCameras, cameras: Ca
     assert len(sources) == 3
 
 
-def test_a_camera_that_ended_is_silent_at_once(tmp_path: Path):
+@pytest.mark.parametrize("error", [None, OSError, ValueError, RuntimeError])
+def test_a_camera_that_ended_is_silent_at_once(tmp_path: Path, error: type[Exception] | None):
     class OneFrame(PretendCameras):
         def pictures(self, camera: CameraDevice, stop: Event) -> Iterator[Frame]:
             yield next(super().pictures(camera, stop))
+            if error is not None:
+                raise error
 
     cameras = Cameras(OneFrame(1), tmp_path / "cameras.json", monotonic=lambda: 0.0)
     cameras.start()

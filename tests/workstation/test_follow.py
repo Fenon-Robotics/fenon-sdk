@@ -6,6 +6,7 @@ import pytest
 
 from fenon._workstation.config import WORKSTATION_LIMITS
 from fenon._workstation.follow import (
+    AlreadyOnError,
     Follower,
     LeaderSample,
     NotCalibratedError,
@@ -40,19 +41,23 @@ def powered(arm: PretendArm) -> set[int]:
 
 
 class Pair:
-    def __init__(self, arm: PretendArm) -> None:
+    def __init__(self, arm: PretendArm, *, is_ours: bool = False) -> None:
         self.arm = arm
         self.now = 100.0
         self.powered_up = 0
         self.tried: set[int] = set()
         self.follower = Follower(
-            MotorBus(arm), monotonic=lambda: self.now, before_pace=self.note, before_enable=self.tried.add
+            MotorBus(arm),
+            monotonic=lambda: self.now,
+            before_pace=self.note,
+            before_enable=self.tried.add,
+            is_ours=is_ours,
         )
         self.may_move: Callable[[], bool] = lambda: True
 
     @classmethod
     def over(cls, arm: PretendArm) -> "Pair":
-        return cls(arm)
+        return cls(arm, is_ours=True)
 
     def note(self) -> None:
         self.powered_up += 1
@@ -407,7 +412,7 @@ def test_a_joint_already_on_never_gets_a_goal_away_from_where_it_is():
     first = Pair(arm)
     first.join()
     arm.stuck = {1: 2100}
-    again = Pair(arm)
+    again = Pair.over(arm)
     arm.written.clear()
 
     def shove(motor: int, address: int) -> None:
@@ -590,3 +595,29 @@ def test_a_start_whose_speed_limit_was_refused_goes_no_further():
     assert pair.follower.state.step == "lining_up"
     assert not {address for _, address, _ in pair.arm.written} & {40, 42}
     assert pair.tried == set()
+
+
+@pytest.mark.parametrize("others", [1, 3, 6])
+def test_a_joint_something_else_switches_on_during_the_start_is_left_alone(others: int):
+    arm = arm_at()
+    pair = Pair(arm)
+
+    def switch_on(motor: int, address: int) -> None:
+        if (motor, address) == (max(1, others - 1), 42 if others == 1 else 40):
+            arm.registers[others][40] = 1
+
+    arm.before_write = switch_on
+    with pytest.raises(AlreadyOnError):
+        pair.step()
+    assert powered(arm) == {others}
+    assert pair.tried == set(range(1, others))
+    assert pair.follower.left_on == set()
+
+
+def test_an_arm_something_else_switched_on_gets_nothing_written():
+    arm = arm_at()
+    pair = Pair(arm)
+    arm.registers[4].update({40: 1, 42: 2048})
+    with pytest.raises(AlreadyOnError):
+        pair.step()
+    assert arm.written == []

@@ -17,7 +17,9 @@ own ID can steer it. Cancelling takes effect at once, before the next motor is s
 anything still queued, until saving has begun; then the save runs to its end, and ``close`` waits for it.
 
 A robot arm copies the arm a person holds on its own thread too (``follow.py``), from the other arm's latest
-reading. An arm whose motors were on before is refused, so ending never drops what someone else held up.
+reading. An arm whose motors something else switched on is refused, even while it's lining up, so ending
+never drops what someone else held up. Until its motors are on, a page that goes quiet or a camera without a
+picture ends the start for good: they never come on by themselves once that is over.
 ``_pairs`` holds each such pair from the page's ``start``. It has to hear ``stay`` often or the
 robot arm stops and holds, and it belongs to one opening of the board: after an unplug only a new ``start``
 moves the arm.
@@ -54,6 +56,7 @@ from .calibration import ENDED, Calibration, CalibrationState, arm_named, unfini
 from .can import BoardDownError, CanBoards, NoCanBoards
 from .config import WORKSTATION_LIMITS
 from .follow import (
+    AlreadyOnError,
     Follower,
     FollowState,
     LeaderSample,
@@ -138,6 +141,7 @@ class _Pair:
     held: Event = field(default_factory=Event)
     left: Event = field(default_factory=Event)
     ended: Event = field(default_factory=Event)
+    called_off: Event = field(default_factory=Event)
     reader: _Reader | None = None
     leader_reader: _Reader | None = None
     lost_leader: Event = field(default_factory=Event)
@@ -757,9 +761,14 @@ class Rig:
         def is_wanted() -> bool:
             return not pair.ended.is_set() and not reader.stop.is_set() and not self._is_wanted_off(arm)
 
+        def is_called_off() -> bool:
+            if not self._is_heard(pair) or not pair.may_switch_on():
+                pair.called_off.set()
+            return pair.called_off.is_set()
+
         def may_move() -> bool:
             has_joined = pair.state is not None and pair.state.step != "lining_up"
-            return is_wanted() and self._is_heard(pair) and (has_joined or pair.may_switch_on())
+            return is_wanted() and (self._is_heard(pair) if has_joined else not is_called_off())
 
         def leader() -> LeaderSample | None:
             with self._lock:
@@ -781,6 +790,7 @@ class Rig:
                 monotonic=self._monotonic,
                 before_pace=lambda: self._note_pace(arm, bus),
                 before_enable=lambda motor: self._note_enable(arm, motor),
+                is_ours=is_ours,
             )
             pair.ranges = follower.ranges
             while is_wanted():
@@ -801,12 +811,16 @@ class Rig:
                 self._report(reader, replace(ready, joints=joints, motors_on=is_moving or ready.motors_on))
                 if state.step == "holding" or follower.left_on:
                     return
-                if state.step == "lining_up" and not self._is_heard(pair):
+                if state.step == "lining_up" and is_called_off():
                     self._drop(pair)
                     return
                 self._wait_for_next(reader, began)
         except NotCalibratedError:
             pair.problem = "not_calibrated"
+        except AlreadyOnError:
+            with self._lock:
+                self._last_seen_on.add(arm)
+            self._drop(pair)
         finally:
             with self._lock:
                 pair.sample = None

@@ -15,11 +15,12 @@ five USB cameras. The follow rules are SO101-Studio's, made stricter:
   keeps 300 ticks clear of its encoder's zero, where a motor would go back the long way round; pushed across it anyway,
   it holds where it is.
 - Copying starts only between two arms placed as a pair at that moment, with a picture from every placed camera until
-  the motors are on. A write that wasn't allowed ends the start.
+  the motors are on. Losing one, or the page, before that ends the start for good, so the motors never come on by
+  themselves when the picture is back. A write that wasn't allowed ends the start.
 - Stopping works from any page at any moment, for every arm that may be powered: it tries every motor even when one is silent, and is remembered for an
   arm that is unplugged. Ending the program switches off every arm it switched on before
-  it waits for anything else, or names the ones it couldn't. An arm that was on before never starts
-  copying, and stays on at the end, since nobody asked us to drop it: the terminal says so while it runs and names it at
+  it waits for anything else, or names the ones it couldn't. An arm something else switched on, before the
+  start or while it lines up, never starts copying, and stays on at the end, since nobody asked us to drop it: the terminal says so while it runs and names it at
   the end. Stop arms switches it off, and then it can start.
 
 A take has 30 moments a second. An arm and a camera run on their own clocks, so each moment takes the latest reading of

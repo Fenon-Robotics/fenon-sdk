@@ -1,7 +1,8 @@
 """The cameras a person placed on the bench: which one stands where, and the latest picture from each.
 
 A camera is opened only once the person has said where it stands, so its light never comes on by itself.
-Each open camera has its own thread. A picture counts as live only while it's fresh when someone asks.
+Each open camera has its own thread. A picture counts as live only while it's fresh when someone asks, and
+not once its thread has ended, whatever ended it.
 Computers know a USB camera only by its name, so two of the same model are told apart by the order they're
 found in; the person sees each picture before recording.
 """
@@ -216,7 +217,7 @@ class Cameras:
                     camera.thread.start()
 
     def _read(self, camera: _Camera) -> None:
-        with suppress(OSError):
+        with suppress(Exception):
             for frame in self._feeds.pictures(camera.device, camera.stop):
                 if camera.stop.is_set():
                     return
