@@ -661,3 +661,64 @@ def test_a_joint_something_else_switches_on_keeps_its_goal():
     with pytest.raises(AlreadyOnError):
         pair.step()
     assert (arm.registers[3][40], arm.registers[3][42]) == (1, 1234)
+
+
+def test_a_joint_that_comes_on_between_two_tries_is_left_alone():
+    class Meddled(PretendArm):
+        refused = False
+
+        def write(self, data: bytes, /) -> int:
+            motor, instruction, address = data[2], data[4], data[5]
+            if (motor, instruction, address) == (3, 0x03, 40) and not self.refused:
+                self.refused = True
+                return len(data)
+            sent = super().write(data)
+            if self.refused and (motor, instruction, address) == (3, 0x02, 40):
+                self.registers[3][40] = 1
+            return sent
+
+    arm = Meddled()
+    arm.registers, arm.positions = arm_at().registers, arm_at().positions
+    pair = Pair(arm)
+    with pytest.raises(AlreadyOnError):
+        pair.step()
+    assert powered(arm) == {3}
+    assert pair.follower.left_on == set()
+
+
+def test_an_arm_only_joins_with_power_on_every_joint():
+    arm = arm_at()
+    first = Pair(arm)
+    first.join()
+    again = Pair.over(arm)
+    arm.written.clear()
+
+    def lose_power(motor: int, address: int) -> None:
+        if (motor, address) == (2, 46):
+            arm.registers[1][40] = 0
+            arm.positions = dict.fromkeys(SO101_JOINTS.values(), 2048) | {6: 2500}
+
+    arm.before_write = lose_power
+    again.step()
+    assert again.follower.state.step == "lining_up"
+    assert 1 not in again.follower.ours
+    arm.before_write = None
+    again.now += WORKSTATION_LIMITS.switch_on_pause_s
+    again.step()
+    assert again.follower.state.step == "joining"
+    assert powered(arm) == set(SO101_JOINTS.values())
+
+
+def test_a_rollback_cut_short_only_keeps_the_joints_not_confirmed_off():
+    arm = arm_at()
+    pair = Pair(arm)
+    pair.may_move = lambda: len(powered(arm)) < 3
+
+    def unplug(motor: int, address: int) -> None:
+        if (motor, address) == (2, 40) and arm.registers[2][40]:
+            arm.unplugged = True
+
+    arm.before_write = unplug
+    with pytest.raises(OSError, match="unplugged"):
+        pair.step()
+    assert pair.follower.left_on == {2, 3}

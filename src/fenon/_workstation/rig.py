@@ -28,13 +28,14 @@ moves the arm.
 it left on, until each has been seen off: one that comes back on after that isn't ours. ``_releases`` names
 the arms a person wants off, whoever switched them on. All go by the arm's ID, so they outlive an unplug, and
 move with it when a second board with the same serial number changes that ID. A silent motor doesn't stop the
-others from being switched off. When the program ends it switches off every joint in ``_switched_on``,
-opening its board once more if need be; ``maybe_on`` names the ones that couldn't be. ``_last_seen_on`` names
-every arm whose motors were on when it last answered, whoever switched them on, from the moment one motor
-says so, so stopping reaches it after a silence too. The end of the program leaves what it didn't switch on
-as it is (``stays_on``, ``_not_ours``), and ``maybe_on`` names it as well. Once a start is over, neither of
-its two arms is written to for it. ``_paces`` keeps each motor's own speed settings until they're confirmed
-back, which waits until the motors are off.
+others from being switched off, each one confirmed off is forgotten at once, and a person's Stop never waits
+for a look at the power. When the program ends it switches off every joint in ``_switched_on``, opening its
+board once more if need be; ``maybe_on`` names the ones that couldn't be. ``_last_seen_on`` names every arm
+whose motors were on when it last answered, whoever switched them on, from the moment one motor says so, so
+stopping reaches it after a silence too. The end of the program leaves what it didn't switch on as it is
+(``stays_on``, ``_not_ours``), and ``maybe_on`` names it as well. Once a start is over, neither of its two
+arms is written to for it. ``_paces`` keeps each motor's own speed settings until they're confirmed back,
+which waits until the motors are off.
 
 An arm whose save never finished, in this run or an earlier one, is ``unfinished`` until it's calibrated
 again. That comes from the records on disk, so it shows with the arm unplugged too. A record whose board
@@ -376,22 +377,22 @@ class Rig:
             return arm in self._releases or (self._stop.is_set() and arm in self._switched_on)
 
     def _release(self, arm: str, bus: MotorBus) -> None:
+        def forget(motor: int) -> None:
+            with self._lock:
+                _take_away(self._partly_on, arm, {motor})
+                _take_away(self._switched_on, arm, {motor})
+
         with self._lock:
             is_all = arm in self._releases
             some = set(self._partly_on.get(arm, ()))
             if self._stop.is_set():
                 some |= self._switched_on.get(arm, set())
         if is_all:
-            if _is_so101(bus) and not switch_off(bus):
+            if _is_so101(bus) and not switch_off(bus, on_off=forget):
                 self._note_off(arm, bus)
-        elif some and _is_so101(bus):
-            off = some - switch_off(bus, some)
-            with self._lock:
-                _take_away(self._partly_on, arm, off)
-                _take_away(self._switched_on, arm, off)
-            if off == some:
-                with suppress(MotorSilentError):
-                    self._look_at_power(arm, bus)
+        elif some and _is_so101(bus) and not switch_off(bus, some, on_off=forget):
+            with suppress(MotorSilentError):
+                self._look_at_power(arm, bus)
 
     def _note_off(self, arm: str, bus: MotorBus) -> None:
         with self._lock:
@@ -478,6 +479,8 @@ class Rig:
         powered: set[int] = set()
         silent: MotorSilentError | None = None
         for motor in SO101_JOINTS.values():
+            if self._is_wanted_off(arm):
+                return True
             try:
                 has_power = bus.number(motor, TORQUE, 1) != 0
             except MotorSilentError as error:
@@ -717,7 +720,7 @@ class Rig:
             if pair is None:
                 self._give_pace_back(reader.board.id, bus)
             is_looking_due = self._monotonic() - looked_at >= WORKSTATION_LIMITS.search_period_s
-            if ready.motors_on and is_looking_due and (pair is None or pair.is_over):
+            if is_looking_due and (pair is None or pair.is_over):
                 ready = replace(ready, motors_on=self._look_at_power(reader.board.id, bus))
                 looked_at = self._monotonic()
             if pair is not None and pair.follower == reader.board.id and not pair.is_over:
@@ -810,6 +813,8 @@ class Rig:
         if is_strange:
             self._drop(pair)
             return
+        if not is_wanted():
+            return
         pair.reader = reader
         follower: Follower | None = None
         try:
@@ -835,7 +840,8 @@ class Rig:
                         self._partly_on.pop(arm, None)
                     pair.state = state
                     pair.sample = PairSample(began, joints, dict(follower.goals)) if is_moving else None
-                self._report(reader, replace(ready, joints=joints, motors_on=is_moving or ready.motors_on))
+                has_power = bool(follower.ours or follower.left_on)
+                self._report(reader, replace(ready, joints=joints, motors_on=has_power))
                 if state.step == "holding" or follower.left_on:
                     return
                 if state.step == "lining_up" and is_called_off():

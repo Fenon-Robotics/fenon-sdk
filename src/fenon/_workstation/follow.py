@@ -7,9 +7,9 @@ the same checks, with the arm in hand and the page still answering. If one doesn
 switched on go off again, and an arm that was already holding itself up goes on holding. ``left_on`` names
 the ones that couldn't be confirmed. Only joints this program switched on (``ours``) may have power before:
 any other one ends the attempt with ``AlreadyOnError``. Every round of lining up looks, and so does each
-motor's turn. A joint found off is no longer ours, so one that comes back on by other means isn't either.
-Whether the page, the camera and the person still allow it is asked last, right before a motor is told
-anything.
+motor's turn, every try of it. All of them must have power before the arm joins. A joint found off is no
+longer ours, so one that comes back on by other means isn't either. Whether the page, the camera and the
+person still allow it is asked last, right before a motor is told anything.
 
 From there its goal walks towards the arm in hand at a limited speed, slowly for the first ``join_s``. The
 motors get the same limit themselves (``Pace``), and a goal never gets further than ``furthest_lead_ticks``
@@ -116,8 +116,15 @@ def switch_off(
     bus: MotorBus,
     motors: Iterable[int] = tuple(SO101_JOINTS.values()),
     may_write: Callable[[], bool] = lambda: True,
+    on_off: Callable[[int], None] = lambda _: None,
 ) -> set[int]:
-    return {motor for motor in motors if not _is_switched_off(bus, motor, may_write)}
+    left: set[int] = set()
+    for motor in tuple(motors):
+        if _is_switched_off(bus, motor, may_write):
+            on_off(motor)
+        else:
+            left.add(motor)
+    return left
 
 
 def _is_switched_off(bus: MotorBus, motor: int, may_write: Callable[[], bool]) -> bool:
@@ -217,9 +224,13 @@ class Follower:
                 self.ours.discard(motor)
         return powered
 
-    def _check_off(self, motor: int) -> None:
-        if self._bus.number(motor, TORQUE, 1):
+    def _is_as_before(self, motor: int, was_on: set[int]) -> bool:
+        has_power = self._bus.number(motor, TORQUE, 1) != 0
+        if has_power and motor not in was_on:
             raise AlreadyOnError
+        if not has_power:
+            self.ours.discard(motor)
+        return has_power == (motor in was_on)
 
     def _is_near(self, name: str, at: int, leader: LeaderSample) -> bool:
         is_inside = abs(self._inside(name, at) - at) <= WORKSTATION_LIMITS.still_ticks
@@ -240,14 +251,11 @@ class Follower:
             return is_ready(name) and abs(self.joints[name] - goal) <= 2 * WORKSTATION_LIMITS.still_ticks
 
         def may_aim(name: str, motor: int) -> bool:
-            if motor not in was_on:
-                self._check_off(motor)
-            return is_ready(name)
+            return self._is_as_before(motor, was_on) and is_ready(name)
 
         def may_enable(name: str, motor: int) -> bool:
-            if motor not in tried:
-                self._check_off(motor)
-            if not is_ready_at_goal(name):
+            tried.discard(motor)
+            if not self._is_as_before(motor, was_on) or not is_ready_at_goal(name):
                 return False
             tried.add(motor)
             self._before_enable(motor)
@@ -268,14 +276,17 @@ class Follower:
                     self._bus, motor, TORQUE, 1, 1, lambda name=name, motor=motor: may_enable(name, motor)
                 ):
                     return False
-            is_done = all(is_ready_at_goal(name) for name in SO101_JOINTS)
+            is_done = all(
+                self._is_as_before(motor, was_on | tried) and is_ready_at_goal(name)
+                for name, motor in SO101_JOINTS.items()
+            )
             if is_done:
                 self.ours |= tried
             return is_done
         finally:
             if not is_done and tried:
-                self.left_on = tried
-                self.left_on = switch_off(self._plain, tried)
+                self.left_on = set(tried)
+                switch_off(self._plain, tried, on_off=self.left_on.discard)
 
     def _aim(self, name: str, motor: int, is_ready: Callable[[], bool]) -> bool:
         for _ in range(WORKSTATION_LIMITS.read_attempts):

@@ -24,6 +24,8 @@ five USB cameras. The follow rules are SO101-Studio's, made stricter:
   the end. Stop arms switches it off, and then it can start.
   The program knows this joint by joint: one seen off is no longer ours, so if something else switches it back on, it
   keeps its goal and its power while the others are switched off.
+  Each joint confirmed off is forgotten at once, even if the cable fails before the next. An arm joins only with power on
+  every joint, and a person's Stop never waits for a look at the power.
 - Stop, the page and the cameras are asked last, right before each joint is told anything, and a start that is over tells
   neither of its two arms anything more.
 
