@@ -3,7 +3,9 @@
 A take is a folder on this computer: ``take.json``, ``signals.jsonl`` with one line per moment, and one MP4
 per camera with exactly one picture per line. A camera and an arm run on their own clocks, so a moment takes
 the latest reading of each: at most a fifth of a second old, and never the same one more than five times
-running. When one can't keep that up, or this computer falls behind, the take ends there and says why.
+running. When one can't keep that up, or this computer falls behind, the take ends there and says why. The
+video encoder is warmed up by ``start``, before any arm can move: its first use after an install freezes this
+program for about 200 ms, longer than a take may lag or an arm in hand may be silent.
 
 Positions are motor ticks, and ``take.json`` keeps each arm's calibrated ranges, so they can be turned into
 angles later. Until the person has said whether it worked, a take waits in ``unanswered``; one left there by
@@ -31,7 +33,7 @@ from pydantic import BaseModel, ValidationError
 from .cameras import CameraView, Picture
 from .config import WORKSTATION_LIMITS
 from .rig import PairSample
-from .video import Movie
+from .video import Movie, warm_up
 
 TakeProblem = Literal["arm", "camera", "computer", "disk", "too_long"]
 RecorderStep = Literal["idle", "recording", "check"]
@@ -97,6 +99,7 @@ class Recorder:
         self._is_closed = False
 
     def start(self) -> None:
+        warm_up()
         with self._disk:
             for left in (self._folder / _UNANSWERED, *self._folder.glob(f"{_DELETED}*")):
                 shutil.rmtree(left, ignore_errors=True)

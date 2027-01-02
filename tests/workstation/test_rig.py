@@ -263,9 +263,8 @@ def test_an_unfinished_save_is_shown_until_the_arm_is_whole(bench: Bench, rig: R
     arm.before_write = pull
     rig.calibrate("LEFT", ONE, "save")
     until(rig, lambda arms: step(arms) == "unfinished")
-    until(rig, lambda arms: arms[0].status == "silent")
-    [gone] = rig.arms()
-    assert (gone.unfinished, step([gone])) == (True, "unfinished")
+    [gone] = until(rig, lambda arms: arms[0].status == "silent" and arms[0].unfinished)
+    assert step([gone]) == "unfinished"
     rig.calibrate("LEFT", ONE, "cancel")
     [gone] = rig.arms()
     assert (gone.unfinished, gone.calibration) == (True, None)

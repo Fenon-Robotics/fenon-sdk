@@ -4,9 +4,11 @@ import json
 import struct
 import time
 from collections.abc import Callable, Iterator
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 from threading import enumerate as enumerate_threads
+from typing import ClassVar
 
 import av
 import pytest
@@ -18,7 +20,7 @@ from fenon._workstation.motors import SO101_JOINTS
 from fenon._workstation.pretend import PretendCameras
 from fenon._workstation.rig import PairSample
 from fenon._workstation.takes import Recorder, TakeArm
-from fenon._workstation.video import Frame, can_capture
+from fenon._workstation.video import Frame, Movie, can_capture
 
 FIRST, SECOND = "Pretend camera#1", "Pretend camera#2"
 ARM = TakeArm(side="middle", follower="ROBOT", leader="HAND", ranges={"gripper": (2000, 3000)})
@@ -411,3 +413,73 @@ def test_a_camera_that_ended_is_silent_at_once(tmp_path: Path, error: type[Excep
         assert not cameras.are_live()
     finally:
         cameras.close()
+
+
+class ColdMovie(Movie):
+    slow: ClassVar[set[str]] = set()
+    fails: ClassVar[bool] = False
+
+    def __init__(self, place: Path | BytesIO, width: int, height: int) -> None:
+        self._is_warm_up = isinstance(place, BytesIO)
+        self._start("open")
+        super().__init__(place, width, height)
+
+    def add(self, frame: Frame, index: int) -> None:
+        self._start("encode")
+        if self._is_warm_up and self.fails:
+            raise MemoryError
+        super().add(frame, index)
+
+    def _start(self, part: str) -> None:
+        if part in self.slow:
+            self.slow.remove(part)
+            time.sleep(0.3)
+
+
+@pytest.fixture
+def cold(monkeypatch: pytest.MonkeyPatch) -> type[ColdMovie]:
+    for module in ("takes", "video"):
+        monkeypatch.setattr(f"fenon._workstation.{module}.Movie", ColdMovie)
+    monkeypatch.setattr(ColdMovie, "slow", set())
+    monkeypatch.setattr(ColdMovie, "fails", False)
+    return ColdMovie
+
+
+@pytest.mark.parametrize("part", ["open", "encode"])
+def test_the_video_encoder_starts_before_any_take(
+    bench: Bench, cameras: Cameras, tmp_path: Path, cold: type[ColdMovie], part: str
+):
+    cold.slow.add(part)
+    recorder = Recorder(bench, cameras.pictures, tmp_path / "takes")
+    recorder.start()
+    assert cold.slow == set()
+    record(recorder, cameras)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    assert recorder.state.problem is None
+    assert recorder.state.seconds >= 0.3
+    assert names(recorder, taken_id(recorder)) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
+    recorder.close()
+
+
+def test_a_warm_up_that_fails_changes_nothing(
+    bench: Bench, cameras: Cameras, tmp_path: Path, cold: type[ColdMovie]
+):
+    cold.fails = True
+    recorder = Recorder(bench, cameras.pictures, tmp_path / "takes")
+    recorder.start()
+    record(recorder, cameras)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    assert recorder.state.problem is None
+    recorder.close()
+
+
+def test_a_take_that_ends_before_its_first_picture_says_why(
+    bench: Bench, recorder: Recorder, cameras: Cameras
+):
+    bench.is_answering = False
+    time.sleep(WorkstationLimits().sample_max_age_s + 0.05)
+    record(recorder, cameras)
+    until(lambda: recorder.state.step == "check")
+    assert (recorder.state.problem, recorder.state.seconds) == ("arm", 0)
