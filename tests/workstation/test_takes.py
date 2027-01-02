@@ -18,7 +18,7 @@ from fenon._workstation.motors import SO101_JOINTS
 from fenon._workstation.pretend import PretendCameras
 from fenon._workstation.rig import PairSample
 from fenon._workstation.takes import Recorder, TakeArm
-from fenon._workstation.video import Frame, can_capture
+from fenon._workstation.video import Frame, Movie, can_capture
 
 FIRST, SECOND = "Pretend camera#1", "Pretend camera#2"
 ARM = TakeArm(side="middle", follower="ROBOT", leader="HAND", ranges={"gripper": (2000, 3000)})
@@ -411,3 +411,29 @@ def test_a_camera_that_ended_is_silent_at_once(tmp_path: Path, error: type[Excep
         assert not cameras.are_live()
     finally:
         cameras.close()
+
+
+def test_films_that_take_long_to_open_do_not_end_the_take(
+    recorder: Recorder, cameras: Cameras, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    class SlowMovie(Movie):
+        def __init__(self, path: Path, width: int, height: int) -> None:
+            time.sleep(0.3)
+            super().__init__(path, width, height)
+
+    monkeypatch.setattr("fenon._workstation.takes.Movie", SlowMovie)
+    record(recorder, cameras)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    assert recorder.state.problem is None
+    assert recorder.state.seconds >= 0.3
+
+
+def test_a_take_that_ends_before_its_first_picture_says_why(
+    bench: Bench, recorder: Recorder, cameras: Cameras
+):
+    bench.is_answering = False
+    time.sleep(WorkstationLimits().sample_max_age_s + 0.05)
+    record(recorder, cameras)
+    until(lambda: recorder.state.step == "check")
+    assert (recorder.state.problem, recorder.state.seconds) == ("arm", 0)

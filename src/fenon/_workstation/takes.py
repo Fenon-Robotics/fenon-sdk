@@ -3,7 +3,8 @@
 A take is a folder on this computer: ``take.json``, ``signals.jsonl`` with one line per moment, and one MP4
 per camera with exactly one picture per line. A camera and an arm run on their own clocks, so a moment takes
 the latest reading of each: at most a fifth of a second old, and never the same one more than five times
-running. When one can't keep that up, or this computer falls behind, the take ends there and says why.
+running. When one can't keep that up, or this computer falls behind, the take ends there and says why. The
+films are opened before the first moment: the first one after an install takes longer than a take may lag.
 
 Positions are motor ticks, and ``take.json`` keeps each arm's calibrated ranges, so they can be turned into
 angles later. Until the person has said whether it worked, a take waits in ``unanswered``; one left there by
@@ -239,8 +240,12 @@ class Recorder:
     def _write_moments(self, take: Take, folder: Path) -> tuple[int, TakeProblem | None]:
         videos: dict[CameraView, Movie] = {}
         sources = _Sources()
-        began, index, problem = self._monotonic(), 0, None
+        index, problem = 0, None
         try:
+            for view, picture in self._pictures().items():
+                if view in take.cameras:
+                    videos[view] = Movie(folder / f"{view}.mp4", picture.frame.width, picture.frame.height)
+            began = self._monotonic()
             with (folder / "signals.jsonl").open("w") as signals:
                 while not self._finish.is_set():
                     now = self._monotonic()
