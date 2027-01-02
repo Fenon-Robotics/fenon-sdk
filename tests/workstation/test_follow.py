@@ -10,6 +10,7 @@ from fenon._workstation.follow import (
     Follower,
     LeaderSample,
     NotCalibratedError,
+    PowerLostError,
     calibrated_ranges,
     switch_off,
 )
@@ -722,3 +723,35 @@ def test_a_rollback_cut_short_only_keeps_the_joints_not_confirmed_off():
     with pytest.raises(OSError, match="unplugged"):
         pair.step()
     assert pair.follower.left_on == {2, 3}
+
+
+@pytest.mark.parametrize("motor", [1, 3, 6])
+def test_a_joint_that_loses_its_power_while_copying_stops_the_others(motor: int):
+    pair = Pair.over(arm_at())
+    pair.join()
+    pair.arm.registers[motor][40] = 0
+    pair.arm.written.clear()
+    with pytest.raises(PowerLostError):
+        pair.step(**dict.fromkeys(SO101_JOINTS, 2300))
+    assert [written for written, _, _ in pair.arm.written] == list(range(1, motor))
+    assert motor not in pair.follower.ours
+    assert powered(pair.arm) == set(SO101_JOINTS.values()) - {motor}
+
+
+def test_a_joint_found_off_at_the_last_look_is_not_told_to_switch_off_again():
+    arm = arm_at()
+    pair = Pair(arm)
+
+    class Dropping(PretendArm):
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (1, 0x02, 40) and self.registers[6][40]:
+                self.registers[1][40] = 0
+            return super().write(data)
+
+    arm.__class__ = Dropping
+    pair.step()
+    assert pair.follower.state.step == "lining_up"
+    assert (1, 40, 0) not in arm.written
+    assert {motor for motor, address, value in arm.written if (address, value) == (40, 0)} == {2, 3, 4, 5, 6}
+    assert powered(arm) == set()
+    assert pair.follower.left_on == set()

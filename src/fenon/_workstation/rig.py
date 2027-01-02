@@ -704,6 +704,7 @@ class Rig:
         )
         history: deque[tuple[float, dict[str, int]]] = deque()
         looked_at = self._monotonic()
+        has_missed = False
         while not reader.stop.is_set():
             if reader.attempt is not None:
                 self._calibrate(reader, bus, ready, reader.attempt)
@@ -721,8 +722,13 @@ class Rig:
                 self._give_pace_back(reader.board.id, bus)
             is_looking_due = self._monotonic() - looked_at >= WORKSTATION_LIMITS.search_period_s
             if is_looking_due and (pair is None or pair.is_over):
-                ready = replace(ready, motors_on=self._look_at_power(reader.board.id, bus))
-                looked_at = self._monotonic()
+                try:
+                    ready = replace(ready, motors_on=self._look_at_power(reader.board.id, bus))
+                    looked_at, has_missed = self._monotonic(), False
+                except MotorSilentError:
+                    if has_missed:
+                        raise
+                    has_missed = True
             if pair is not None and pair.follower == reader.board.id and not pair.is_over:
                 self._copy(reader, bus, ready, pair)
                 ready = replace(ready, motors_on=self._see_power(reader.board.id, bus))

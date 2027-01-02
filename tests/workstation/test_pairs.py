@@ -934,3 +934,44 @@ def test_stopping_does_not_wait_for_a_look_at_every_joint(bench: Bench, rig: Rig
     rig.stop_all()
     until(rig, lambda: not is_on(arm))
     assert 0 in looks[:2]
+
+
+def test_a_joint_without_power_ends_the_copying_and_can_be_let_go(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.registers[3][40] = 0
+    until(rig, lambda: pair(rig).problem == "arm_lost", stay="one")
+    held = {motor: bench.robot.registers[motor][42] for motor in STILL}
+    bench.hand.positions = {**STILL, 1: 2400}
+    time.sleep(0.05)
+    assert {motor: bench.robot.registers[motor][42] for motor in STILL} == held
+    until(rig, lambda: robot(rig).status == "ready" and bool(robot(rig).motors_on))
+    rig.let_go("ROBOT")
+    until(rig, lambda: not is_on(bench.robot))
+
+
+@pytest.mark.parametrize("misses", [1, 2])
+def test_an_idle_arm_is_only_silent_once_its_power_is_missed_twice(bench: Bench, rig: Rig, misses: int):
+    attempts = WorkstationLimits().read_attempts * misses
+    seen: list[str] = []
+    report = rig._report
+
+    def watched(reader: rig_module._Reader, reading: ArmReading, *extra: ArmReading) -> None:
+        if reading.id == "ROBOT":
+            seen.append(reading.status)
+        report(reader, reading, *extra)
+
+    class Missing(PretendArm):
+        left = attempts
+
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (3, 0x02, 40) and self.left:
+                self.left -= 1
+                return len(data)
+            return super().write(data)
+
+    rig._report = watched
+    bench.robot.__class__ = Missing
+    until(rig, lambda: getattr(bench.robot, "left", 1) == 0)
+    seen_by_now = len(seen)
+    until(rig, lambda: len(seen) > seen_by_now + 3)
+    assert ("silent" in seen) == (misses == 2)
