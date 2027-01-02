@@ -29,6 +29,7 @@ _READ = 0x02
 _MODEL_NUMBER = 3
 _MIN_POSITION = 9
 _MAX_POSITION = 11
+_TORQUE = 40
 _PRESENT_POSITION = 56
 _SIGN_BIT = 1 << 15
 
@@ -68,6 +69,10 @@ def reply_data(reply: bytes, motor: int, size: int, *, sound: bool = False) -> b
     return body[3:]
 
 
+def _signed(value: int) -> int:
+    return -(value & ~_SIGN_BIT) if value & _SIGN_BIT else value
+
+
 class MotorBus:
     def __init__(self, link: BoardLink, *, sound: bool = False) -> None:
         self._link = link
@@ -82,11 +87,14 @@ class MotorBus:
         return self._link.read(reply_size)
 
     def number(self, motor: int, address: int, size: int = 2) -> int:
+        return int.from_bytes(self._stored(motor, address, size), "little")
+
+    def _stored(self, motor: int, address: int, size: int) -> bytes:
         for _ in range(WORKSTATION_LIMITS.read_attempts):
             reply = self.exchange(packet(motor, _READ, address, bytes((size,))), size + 6)
             data = reply_data(reply, motor, size, sound=self._sound)
             if data is not None:
-                return int.from_bytes(data, "little")
+                return data
             if reply_data(reply, motor, size) is not None:
                 raise MotorFaultError(f"Motor {motor} reported a fault.")
         raise MotorSilentError(f"Motor {motor} didn't answer.")
@@ -95,8 +103,11 @@ class MotorBus:
         return self.number(motor, _MODEL_NUMBER)
 
     def position(self, motor: int) -> int:
-        value = self.number(motor, _PRESENT_POSITION)
-        return -(value & ~_SIGN_BIT) if value & _SIGN_BIT else value
+        return _signed(self.number(motor, _PRESENT_POSITION))
+
+    def power_and_position(self, motor: int) -> tuple[bool, int]:
+        data = self._stored(motor, _TORQUE, _PRESENT_POSITION + 2 - _TORQUE)
+        return data[0] != 0, _signed(int.from_bytes(data[-2:], "little"))
 
     def measured_range(self, motor: int) -> tuple[int, int] | None:
         low, high = self.number(motor, _MIN_POSITION), self.number(motor, _MAX_POSITION)

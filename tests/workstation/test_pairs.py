@@ -975,3 +975,31 @@ def test_an_idle_arm_is_only_silent_once_its_power_is_missed_twice(bench: Bench,
     seen_by_now = len(seen)
     until(rig, lambda: len(seen) > seen_by_now + 3)
     assert ("silent" in seen) == (misses == 2)
+
+
+def test_an_arm_switched_on_just_as_its_power_is_missed_is_never_said_to_be_off(bench: Bench, rig: Rig):
+    arm = bench.robot
+    said: list[bool] = []
+    report = rig._report
+
+    def watched(reader: rig_module._Reader, reading: ArmReading, *extra: ArmReading) -> None:
+        report(reader, reading, *extra)
+        if reading.id == "ROBOT" and reading.status == "ready" and arm.registers[3][40]:
+            said.append(reading.motors_on)
+
+    class Missing(PretendArm):
+        left = WorkstationLimits().read_attempts
+
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (3, 0x02, 40) and self.left:
+                self.left -= 1
+                self.registers[3][40] = 1
+                return len(data)
+            return super().write(data)
+
+    rig._report = watched
+    arm.__class__ = Missing
+    until(rig, lambda: len(said) > 3)
+    assert all(said)
+    rig.stop_all()
+    until(rig, lambda: not is_on(arm))

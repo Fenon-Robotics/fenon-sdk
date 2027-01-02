@@ -340,10 +340,14 @@ class Follower:
     def _may_go_on(
         self, name: str, motor: int, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]
     ) -> bool:
-        if not self._bus.number(motor, TORQUE, 1):
+        if not may_move():
+            self.state = FollowState("holding", "page_gone")
+            return False
+        has_power, at = self._bus.power_and_position(motor)
+        if not has_power:
             self.ours.discard(motor)
             raise PowerLostError(f"Motor {motor} lost its power.")
-        at = self.joints[name] = self._bus.position(motor)
+        self.joints[name] = at
         ahead = WORKSTATION_LIMITS.furthest_lead_ticks
         self._keep_pace()
         if not may_move():

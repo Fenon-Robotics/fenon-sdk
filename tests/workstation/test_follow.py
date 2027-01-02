@@ -1,6 +1,7 @@
 """A robot arm copying the arm in hand: lining up, its speed, what stops it, and that it never jumps."""
 
 from collections.abc import Callable
+from typing import ClassVar
 
 import pytest
 
@@ -755,3 +756,44 @@ def test_a_joint_found_off_at_the_last_look_is_not_told_to_switch_off_again():
     assert {motor for motor, address, value in arm.written if (address, value) == (40, 0)} == {2, 3, 4, 5, 6}
     assert powered(arm) == set()
     assert pair.follower.left_on == set()
+
+
+def test_looking_at_the_power_adds_nothing_to_a_round():
+    class Counting(PretendArm):
+        asked: ClassVar[list[tuple[int, int]]] = []
+
+        def write(self, data: bytes, /) -> int:
+            self.asked.append((data[2], data[4]))
+            return super().write(data)
+
+    pair = Pair(arm_at())
+    pair.join()
+    pair.arm.__class__ = Counting
+    pair.step(shoulder_pan=2300)
+    assert Counting.asked == [(motor, does) for motor in SO101_JOINTS.values() for does in (0x02, 0x03)]
+
+
+def test_a_stop_is_seen_before_a_joint_is_read_again():
+    class Counting(PretendArm):
+        asked: ClassVar[list[int]] = []
+
+        def write(self, data: bytes, /) -> int:
+            self.asked.append(data[2])
+            return super().write(data)
+
+    pair = Pair(arm_at())
+    pair.join()
+    pair.arm.__class__ = Counting
+    pair.may_move = lambda: not Counting.asked
+    pair.step(shoulder_pan=2300)
+    assert pair.follower.state.step == "holding"
+    assert Counting.asked == [1]
+
+
+@pytest.mark.parametrize("position", [0, 255, 256, 2048, 4095])
+def test_power_and_position_come_from_one_answer(position: int):
+    arm = arm_at(shoulder_pan=position)
+    bus = MotorBus(arm)
+    assert bus.power_and_position(1) == (False, position) == (False, bus.position(1))
+    arm.registers[1].update({40: 1, 42: position})
+    assert bus.power_and_position(1) == (True, position)
