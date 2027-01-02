@@ -41,7 +41,7 @@ def powered(arm: PretendArm) -> set[int]:
 
 
 class Pair:
-    def __init__(self, arm: PretendArm, *, is_ours: bool = False) -> None:
+    def __init__(self, arm: PretendArm, *, ours: tuple[int, ...] = ()) -> None:
         self.arm = arm
         self.now = 100.0
         self.powered_up = 0
@@ -51,13 +51,13 @@ class Pair:
             monotonic=lambda: self.now,
             before_pace=self.note,
             before_enable=self.tried.add,
-            is_ours=is_ours,
+            ours=ours,
         )
         self.may_move: Callable[[], bool] = lambda: True
 
     @classmethod
     def over(cls, arm: PretendArm) -> "Pair":
-        return cls(arm, is_ours=True)
+        return cls(arm, ours=tuple(SO101_JOINTS.values()))
 
     def note(self) -> None:
         self.powered_up += 1
@@ -621,3 +621,104 @@ def test_an_arm_something_else_switched_on_gets_nothing_written():
     with pytest.raises(AlreadyOnError):
         pair.step()
     assert arm.written == []
+
+
+def test_nothing_but_switching_off_follows_a_stop_seen_at_any_look_at_the_power():
+    class Watched(PretendArm):
+        looks, stop_at, written_before = 0, 0, -1
+
+        def write(self, data: bytes, /) -> int:
+            if (data[4], data[5]) == (0x02, 40):
+                self.looks += 1
+                if self.looks == self.stop_at:
+                    self.written_before = len(self.written)
+            return super().write(data)
+
+    for stop_at in range(1, 60):
+        arm = Watched()
+        arm.registers, arm.positions, arm.stop_at = arm_at().registers, arm_at().positions, stop_at
+        pair = Pair(arm)
+        pair.may_move = lambda arm=arm: arm.written_before < 0
+        pair.step()
+        if arm.written_before < 0:
+            assert pair.follower.state.step == "joining"
+            return
+        assert {write[1:] for write in arm.written[arm.written_before :]} <= {(40, 0)}
+        assert powered(arm) == set()
+    pytest.fail("It never joined.")
+
+
+def test_a_joint_something_else_switches_on_keeps_its_goal():
+    arm = arm_at()
+    pair = Pair(arm)
+    arm.registers[3][42] = 1234
+
+    def switch_on(motor: int, address: int) -> None:
+        if (motor, address) == (2, 42):
+            arm.registers[3][40] = 1
+
+    arm.before_write = switch_on
+    with pytest.raises(AlreadyOnError):
+        pair.step()
+    assert (arm.registers[3][40], arm.registers[3][42]) == (1, 1234)
+
+
+def test_a_joint_that_comes_on_between_two_tries_is_left_alone():
+    class Meddled(PretendArm):
+        refused = False
+
+        def write(self, data: bytes, /) -> int:
+            motor, instruction, address = data[2], data[4], data[5]
+            if (motor, instruction, address) == (3, 0x03, 40) and not self.refused:
+                self.refused = True
+                return len(data)
+            sent = super().write(data)
+            if self.refused and (motor, instruction, address) == (3, 0x02, 40):
+                self.registers[3][40] = 1
+            return sent
+
+    arm = Meddled()
+    arm.registers, arm.positions = arm_at().registers, arm_at().positions
+    pair = Pair(arm)
+    with pytest.raises(AlreadyOnError):
+        pair.step()
+    assert powered(arm) == {3}
+    assert pair.follower.left_on == set()
+
+
+def test_an_arm_only_joins_with_power_on_every_joint():
+    arm = arm_at()
+    first = Pair(arm)
+    first.join()
+    again = Pair.over(arm)
+    arm.written.clear()
+
+    def lose_power(motor: int, address: int) -> None:
+        if (motor, address) == (2, 46):
+            arm.registers[1][40] = 0
+            arm.positions = dict.fromkeys(SO101_JOINTS.values(), 2048) | {6: 2500}
+
+    arm.before_write = lose_power
+    again.step()
+    assert again.follower.state.step == "lining_up"
+    assert 1 not in again.follower.ours
+    arm.before_write = None
+    again.now += WORKSTATION_LIMITS.switch_on_pause_s
+    again.step()
+    assert again.follower.state.step == "joining"
+    assert powered(arm) == set(SO101_JOINTS.values())
+
+
+def test_a_rollback_cut_short_only_keeps_the_joints_not_confirmed_off():
+    arm = arm_at()
+    pair = Pair(arm)
+    pair.may_move = lambda: len(powered(arm)) < 3
+
+    def unplug(motor: int, address: int) -> None:
+        if (motor, address) == (2, 40) and arm.registers[2][40]:
+            arm.unplugged = True
+
+    arm.before_write = unplug
+    with pytest.raises(OSError, match="unplugged"):
+        pair.step()
+    assert pair.follower.left_on == {2, 3}

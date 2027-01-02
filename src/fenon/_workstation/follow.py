@@ -5,8 +5,11 @@ the two arms agrees within ``line_up_ticks`` (about 18 degrees) and the robot ar
 range. Each motor is told to stay where it is. Just before it switches on it is read again and has to pass
 the same checks, with the arm in hand and the page still answering. If one doesn't, the motors this attempt
 switched on go off again, and an arm that was already holding itself up goes on holding. ``left_on`` names
-the ones that couldn't be confirmed. Only an arm this program switched on (``is_ours``) may have motors on
-before: any other one ends the attempt with ``AlreadyOnError``, up to the moment before each motor's turn.
+the ones that couldn't be confirmed. Only joints this program switched on (``ours``) may have power before:
+any other one ends the attempt with ``AlreadyOnError``. Every round of lining up looks, and so does each
+motor's turn, every try of it. All of them must have power before the arm joins. A joint found off is no
+longer ours, so one that comes back on by other means isn't either. Whether the page, the camera and the
+person still allow it is asked last, right before a motor is told anything.
 
 From there its goal walks towards the arm in hand at a limited speed, slowly for the first ``join_s``. The
 motors get the same limit themselves (``Pace``), and a goal never gets further than ``furthest_lead_ticks``
@@ -113,8 +116,15 @@ def switch_off(
     bus: MotorBus,
     motors: Iterable[int] = tuple(SO101_JOINTS.values()),
     may_write: Callable[[], bool] = lambda: True,
+    on_off: Callable[[int], None] = lambda _: None,
 ) -> set[int]:
-    return {motor for motor in motors if not _is_switched_off(bus, motor, may_write)}
+    left: set[int] = set()
+    for motor in tuple(motors):
+        if _is_switched_off(bus, motor, may_write):
+            on_off(motor)
+        else:
+            left.add(motor)
+    return left
 
 
 def _is_switched_off(bus: MotorBus, motor: int, may_write: Callable[[], bool]) -> bool:
@@ -125,19 +135,6 @@ def _is_switched_off(bus: MotorBus, motor: int, may_write: Callable[[], bool]) -
         with suppress(MotorSilentError):
             if bus.number(motor, TORQUE, 1) == 0:
                 return True
-    return False
-
-
-def is_on(bus: MotorBus) -> bool:
-    silent: MotorSilentError | None = None
-    for motor in SO101_JOINTS.values():
-        try:
-            if bus.number(motor, TORQUE, 1):
-                return True
-        except MotorSilentError as error:
-            silent = error
-    if silent is not None:
-        raise silent
     return False
 
 
@@ -154,14 +151,14 @@ class Follower:
         monotonic: Callable[[], float],
         before_pace: Callable[[], None],
         before_enable: Callable[[int], None],
-        is_ours: bool = False,
+        ours: Iterable[int] = (),
     ) -> None:
         self._plain = bus
         self._bus = bus.strictly()
         self._monotonic = monotonic
         self._before_pace = before_pace
         self._before_enable = before_enable
-        self._is_ours = is_ours
+        self.ours = set(ours)
         self._ranges = calibrated_ranges(self._bus)
         if any(self._bus.number(motor, _MODE, 1) != _POSITION_MODE for motor in SO101_JOINTS.values()):
             raise NotCalibratedError
@@ -198,6 +195,7 @@ class Follower:
         return lead if is_fresh else None
 
     def _line_up(self, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]) -> None:
+        self._powered()
         self.joints = {name: self._bus.position(motor) for name, motor in SO101_JOINTS.items()}
         lead = self._fresh(leader)
         apart = (
@@ -215,15 +213,32 @@ class Follower:
         else:
             self._try_again_at = self._monotonic() + WORKSTATION_LIMITS.switch_on_pause_s
 
+    def _powered(self) -> set[int]:
+        powered: set[int] = set()
+        for motor in SO101_JOINTS.values():
+            if self._bus.number(motor, TORQUE, 1):
+                if motor not in self.ours:
+                    raise AlreadyOnError
+                powered.add(motor)
+            else:
+                self.ours.discard(motor)
+        return powered
+
+    def _is_as_before(self, motor: int, was_on: set[int]) -> bool:
+        has_power = self._bus.number(motor, TORQUE, 1) != 0
+        if has_power and motor not in was_on:
+            raise AlreadyOnError
+        if not has_power:
+            self.ours.discard(motor)
+        return has_power == (motor in was_on)
+
     def _is_near(self, name: str, at: int, leader: LeaderSample) -> bool:
         is_inside = abs(self._inside(name, at) - at) <= WORKSTATION_LIMITS.still_ticks
         return is_inside and abs(self._copied(leader)[name] - at) <= WORKSTATION_LIMITS.line_up_ticks
 
     def _switch_on(self, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]) -> bool:
         pace = WORKSTATION_LIMITS.motor_acceleration, WORKSTATION_LIMITS.motor_ticks_per_s
-        was_on = {motor for motor in SO101_JOINTS.values() if self._bus.number(motor, TORQUE, 1)}
-        if was_on and not self._is_ours:
-            raise AlreadyOnError
+        was_on = self._powered()
         tried: set[int] = set()
 
         def is_ready(name: str) -> bool:
@@ -235,14 +250,15 @@ class Follower:
             goal = self._goals[name] = self._bus.number(SO101_JOINTS[name], _GOAL_POSITION)
             return is_ready(name) and abs(self.joints[name] - goal) <= 2 * WORKSTATION_LIMITS.still_ticks
 
+        def may_aim(name: str, motor: int) -> bool:
+            return self._is_as_before(motor, was_on) and is_ready(name)
+
         def may_enable(name: str, motor: int) -> bool:
-            if not is_ready_at_goal(name):
+            tried.discard(motor)
+            if not self._is_as_before(motor, was_on) or not is_ready_at_goal(name):
                 return False
-            if motor not in tried:
-                if self._bus.number(motor, TORQUE, 1):
-                    raise AlreadyOnError
-                tried.add(motor)
-                self._before_enable(motor)
+            tried.add(motor)
+            self._before_enable(motor)
             return True
 
         self._before_pace()
@@ -251,7 +267,7 @@ class Follower:
             if not put_pace(self._bus, dict.fromkeys(SO101_JOINTS.values(), pace), may_move):
                 return False
             for name, motor in SO101_JOINTS.items():
-                if not self._aim(name, motor, lambda name=name: is_ready(name)):
+                if not self._aim(name, motor, lambda name=name, motor=motor: may_aim(name, motor)):
                     return False
             for name, motor in SO101_JOINTS.items():
                 if motor in was_on:
@@ -260,12 +276,17 @@ class Follower:
                     self._bus, motor, TORQUE, 1, 1, lambda name=name, motor=motor: may_enable(name, motor)
                 ):
                     return False
-            is_done = all(is_ready_at_goal(name) for name in SO101_JOINTS)
+            is_done = all(
+                self._is_as_before(motor, was_on | tried) and is_ready_at_goal(name)
+                for name, motor in SO101_JOINTS.items()
+            )
+            if is_done:
+                self.ours |= tried
             return is_done
         finally:
             if not is_done and tried:
-                self.left_on = tried
-                self.left_on = switch_off(self._plain, tried)
+                self.left_on = set(tried)
+                switch_off(self._plain, tried, on_off=self.left_on.discard)
 
     def _aim(self, name: str, motor: int, is_ready: Callable[[], bool]) -> bool:
         for _ in range(WORKSTATION_LIMITS.read_attempts):

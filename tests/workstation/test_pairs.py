@@ -823,3 +823,114 @@ def test_an_arm_something_else_switches_on_while_it_lines_up_is_not_taken_over(b
     assert bench.robot.registers[4][40] == 1
     assert bench.robot.written == []
     assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_only_our_own_joints_are_switched_off_at_the_end(bench: Bench, rig: Rig):
+    join(rig)
+    rig.follow("HAND", "ROBOT", "one", "hold")
+    until(rig, lambda: step(rig) == "holding")
+    bench.hand.positions = {**STILL, 1: 2600}
+    rig.follow("HAND", "ROBOT", "two", "start")
+    until(rig, lambda: step(rig) == "lining_up", stay="two")
+    bench.robot.positions = dict(STILL)
+    bench.robot.registers[4][40] = 0
+    ends = time.monotonic() + 0.1
+    until(rig, lambda: time.monotonic() > ends, stay="two")
+    bench.robot.registers[4].update({40: 1, 42: 2000})
+    until(rig, lambda: rig.pairs() == [] and robot(rig).stays_on, stay="two")
+    rig.follow("HAND", "ROBOT", "three", "start")
+    assert rig.pairs() == []
+    rig.close()
+    assert [motor for motor in STILL if bench.robot.registers[motor][40]] == [4]
+    assert bench.robot.registers[4][42] == 2000
+    assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_stop_arms_switches_off_joints_that_are_not_ours_too(bench: Bench, rig: Rig):
+    join(rig)
+    rig.follow("HAND", "ROBOT", "one", "hold")
+    until(rig, lambda: step(rig) == "holding")
+    bench.robot.registers[4][40] = 0
+    time.sleep(0.1)
+    bench.robot.registers[4][40] = 1
+    until(rig, lambda: robot(rig).stays_on)
+    rig.stop_all()
+    until(rig, lambda: not is_on(bench.robot) and rig.maybe_on() == [])
+    join(rig, "two")
+
+
+def test_the_arm_in_hand_is_left_alone_once_the_start_is_called_off(bench: Bench, rig: Rig):
+    has_picture = Event()
+    has_picture.set()
+    for motor in (2, 5):
+        bench.hand.registers[motor][40] = 1
+
+    def lose(motor: int, address: int) -> None:
+        if (motor, address) == (2, 40):
+            has_picture.clear()
+            ends = time.monotonic() + 2
+            while rig.pairs() and time.monotonic() < ends:
+                time.sleep(0.002)
+
+    bench.hand.before_write = lose
+    rig.follow("HAND", "ROBOT", "one", "start", has_picture.is_set)
+    until(rig, lambda: rig.pairs() == [], stay="one")
+    time.sleep(0.05)
+    assert bench.hand.registers[5][40] == 1
+
+
+def test_a_joint_confirmed_off_before_the_cable_failed_is_not_switched_off_again(bench: Bench, rig: Rig):
+    join(rig)
+    arm, came_back = bench.robot, Event()
+
+    def unplug(motor: int, address: int) -> None:
+        if (motor, address) == (2, 40) and not came_back.is_set():
+            came_back.set()
+            arm.registers[1][40] = 1
+            raise OSError("The board was unplugged.")
+
+    arm.before_write = unplug
+    rig.close()
+    assert came_back.is_set()
+    assert [motor for motor in STILL if arm.registers[motor][40]] == [1]
+    assert rig.maybe_on() == ["ROBOT"]
+
+
+def test_an_arm_that_lost_its_power_while_lining_up_is_not_called_someone_elses(bench: Bench, rig: Rig):
+    join(rig)
+    rig.follow("HAND", "ROBOT", "one", "hold")
+    until(rig, lambda: step(rig) == "holding")
+    bench.hand.positions = {**STILL, 1: 2600}
+    rig.follow("HAND", "ROBOT", "two", "start")
+    until(rig, lambda: step(rig) == "lining_up", stay="two")
+    for motor in STILL:
+        bench.robot.registers[motor][40] = 0
+    until(rig, lambda: not robot(rig).motors_on, stay="two")
+    assert not robot(rig).stays_on
+    assert step(rig) == "lining_up"
+
+
+def test_an_arm_switched_on_by_something_else_while_idle_is_noticed(bench: Bench, rig: Rig):
+    bench.robot.registers[4][40] = 1
+    until(rig, lambda: robot(rig).stays_on)
+
+
+def test_stopping_does_not_wait_for_a_look_at_every_joint(bench: Bench, rig: Rig):
+    join(rig)
+    arm = bench.robot
+    looks: list[int] = []
+
+    class Counting(PretendArm):
+        def write(self, data: bytes, /) -> int:
+            if stopped.is_set() and (data[4], data[5]) == (0x02, 40):
+                looks.append(data[2])
+            elif stopped.is_set() and (data[4], data[5]) == (0x03, 40):
+                looks.append(0)
+            return super().write(data)
+
+    stopped = Event()
+    arm.__class__ = Counting
+    stopped.set()
+    rig.stop_all()
+    until(rig, lambda: not is_on(arm))
+    assert 0 in looks[:2]
