@@ -797,3 +797,18 @@ def test_power_and_position_come_from_one_answer(position: int):
     assert bus.power_and_position(1) == (False, position) == (False, bus.position(1))
     arm.registers[1].update({40: 1, 42: position})
     assert bus.power_and_position(1) == (True, position)
+
+
+def test_a_motor_that_cannot_answer_for_power_and_position_together_is_never_switched_on():
+    class Older(PretendArm):
+        def write(self, data: bytes, /) -> int:
+            if data[4] == 0x02 and data[2] == 6 and data[6] > 2:
+                return len(data)
+            return super().write(data)
+
+    arm = arm_at()
+    pair = Pair(arm)
+    arm.__class__ = Older
+    with pytest.raises(MotorSilentError):
+        pair.step()
+    assert arm.written == []
