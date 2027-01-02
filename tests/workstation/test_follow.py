@@ -773,7 +773,7 @@ def test_looking_at_the_power_adds_nothing_to_a_round():
     assert Counting.asked == [(motor, does) for motor in SO101_JOINTS.values() for does in (0x02, 0x03)]
 
 
-def test_a_stop_is_seen_before_a_joint_is_read_again():
+def test_a_stop_is_seen_before_the_next_joint_is_read():
     class Counting(PretendArm):
         asked: ClassVar[list[int]] = []
 
@@ -784,10 +784,10 @@ def test_a_stop_is_seen_before_a_joint_is_read_again():
     pair = Pair(arm_at())
     pair.join()
     pair.arm.__class__ = Counting
-    pair.may_move = lambda: not Counting.asked
+    pair.may_move = lambda: len(Counting.asked) < 2
     pair.step(shoulder_pan=2300)
     assert pair.follower.state.step == "holding"
-    assert Counting.asked == [1]
+    assert Counting.asked == [1, 1]
 
 
 @pytest.mark.parametrize("position", [0, 255, 256, 2048, 4095])

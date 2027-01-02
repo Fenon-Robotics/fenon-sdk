@@ -10,7 +10,7 @@ import pytest
 from fenon._workstation import follow as follow_module
 from fenon._workstation import rig as rig_module
 from fenon._workstation.config import WorkstationLimits
-from fenon._workstation.motors import SO101_JOINTS, BoardLink
+from fenon._workstation.motors import SO101_JOINTS, BoardLink, MotorBus
 from fenon._workstation.ports import Board
 from fenon._workstation.pretend import PretendArm
 from fenon._workstation.rig import ArmReading, PairReading, Rig
@@ -1003,3 +1003,69 @@ def test_an_arm_switched_on_just_as_its_power_is_missed_is_never_said_to_be_off(
     assert all(said)
     rig.stop_all()
     until(rig, lambda: not is_on(arm))
+
+
+@pytest.mark.parametrize("at", ["first", "last"])
+def test_a_stop_during_a_look_at_the_power_is_never_lost(bench: Bench, rig: Rig, at: str):
+    arm = bench.robot
+    last = 1 if at == "first" else 6
+
+    class Meddled(PretendArm):
+        is_done = False
+
+        def read(self, size: int = 1, /) -> bytes:
+            reply = super().read(size)
+            if size == 7 and len(reply) == 7 and reply[2] == last and not self.is_done:
+                self.is_done = True
+                self.registers[1][40] = 1
+                rig.stop_all()
+            return reply
+
+    arm.__class__ = Meddled
+    until(rig, lambda: getattr(arm, "is_done", False))
+    until(rig, lambda: not is_on(arm) and (1, 40, 0) in arm.written)
+
+
+def test_stop_arms_reaches_an_arm_that_came_on_since_the_last_look(bench: Bench, rig: Rig):
+    for arm in (bench.hand, bench.robot):
+        arm.registers[2][40] = 1
+    rig.stop_all()
+    until(rig, lambda: not is_on(bench.hand) and not is_on(bench.robot))
+    until(rig, lambda: rig.maybe_on() == [])
+
+
+def test_a_stop_goes_before_the_rest_of_the_readings(bench: Bench, rig: Rig):
+    arm = bench.robot
+    after: list[tuple[int, int]] = []
+
+    class Counting(PretendArm):
+        is_stopped = False
+
+        def write(self, data: bytes, /) -> int:
+            if self.is_stopped:
+                after.append((data[4], data[5]))
+            sent = super().write(data)
+            if (data[2], data[4], data[5]) == (1, 0x02, 56) and not self.is_stopped:
+                self.is_stopped = True
+                rig.stop_all()
+            return sent
+
+    arm.__class__ = Counting
+    until(rig, lambda: (1, 40, 0) in arm.written)
+    assert (0x02, 56) not in after[: after.index((0x03, 40))]
+
+
+def test_a_moving_pretend_arm_answers_with_one_position():
+    arm = PretendArm()
+    seen = iter([255, 256])
+    arm._reported = lambda motor: next(seen)
+    assert MotorBus(arm).power_and_position(1) == (False, 255)
+
+
+def test_a_stop_still_waiting_for_a_silent_motor_keeps_reporting_the_arm(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.silent = {3}
+    rig.stop_all()
+    until(rig, lambda: robot(rig).status == "silent" and bool(robot(rig).motors_on))
+    bench.robot.silent = set()
+    until(rig, lambda: robot(rig).status == "ready" and not is_on(bench.robot) and rig.maybe_on() == [])

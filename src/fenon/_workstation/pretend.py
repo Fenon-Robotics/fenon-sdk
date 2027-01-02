@@ -125,11 +125,8 @@ class PretendArm:
         if address == 3:
             return self.model.to_bytes(size, "little")
         if address <= 56 < address + size:
-            known = {
-                56: self._reported(motor) & 0xFF,
-                57: self._reported(motor) >> 8,
-                40: self.registers[motor][40],
-            }
+            position = self._reported(motor)
+            known = {56: position & 0xFF, 57: position >> 8, 40: self.registers[motor][40]}
             return bytes(known.get(at, 0) for at in range(address, address + size))
         return self.registers[motor][address].to_bytes(size, "little")
 

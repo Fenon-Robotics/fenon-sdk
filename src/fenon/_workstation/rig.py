@@ -356,7 +356,9 @@ class Rig:
 
     def stop_all(self) -> None:
         with self._lock:
-            arms = self._tracked() | self._last_seen_on | {pair.follower for pair in self._pairs}
+            here = {reader.board.id for reader in self._readers.values() if reader.reading.status == "ready"}
+            followers = {pair.follower for pair in self._pairs}
+            arms = self._tracked() | self._last_seen_on | followers | (here & self._known)
         for arm in arms:
             self.let_go(arm)
 
@@ -389,14 +391,17 @@ class Rig:
                 some |= self._switched_on.get(arm, set())
         if is_all:
             if _is_so101(bus) and not switch_off(bus, on_off=forget):
-                self._note_off(arm, bus)
+                self._note_off(arm, bus, is_released=True)
         elif some and _is_so101(bus) and not switch_off(bus, some, on_off=forget):
             with suppress(MotorSilentError):
                 self._look_at_power(arm, bus)
 
-    def _note_off(self, arm: str, bus: MotorBus) -> None:
+    def _note_off(self, arm: str, bus: MotorBus, *, is_released: bool = False) -> None:
         with self._lock:
-            self._releases.discard(arm)
+            if is_released:
+                self._releases.discard(arm)
+            elif arm in self._releases:
+                return
             self._switched_on.pop(arm, None)
             self._last_seen_on.discard(arm)
             self._not_ours.discard(arm)
@@ -507,7 +512,8 @@ class Rig:
     def _look_at_power(self, arm: str, bus: MotorBus) -> bool:
         if self._see_power(arm, bus):
             return True
-        self._note_off(arm, bus)
+        if not self._is_wanted_off(arm):
+            self._note_off(arm, bus)
         return False
 
     def pairs(self) -> list[PairReading]:
@@ -735,7 +741,14 @@ class Rig:
             began = self._monotonic()
             is_leading = pair is not None and pair.leader == reader.board.id and not pair.is_over
             source = bus.strictly() if is_leading else bus
-            joints = {name: source.position(motor) for name, motor in SO101_JOINTS.items()}
+            was_wanted_off = self._is_wanted_off(reader.board.id)
+            joints: dict[str, int] = {}
+            for name, motor in SO101_JOINTS.items():
+                if not was_wanted_off and self._is_wanted_off(reader.board.id):
+                    break
+                joints[name] = source.position(motor)
+            if len(joints) < len(SO101_JOINTS):
+                continue
             if pair is not None and is_leading and self._is_heard(pair):
                 self._lead(reader, bus, pair, began, joints)
                 if ready.motors_on and pair.leader_is_free.is_set():
