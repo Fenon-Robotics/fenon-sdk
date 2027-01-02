@@ -4,6 +4,7 @@ import json
 import struct
 import time
 from collections.abc import Callable, Iterator
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 from threading import enumerate as enumerate_threads
@@ -418,10 +419,10 @@ class ColdMovie(Movie):
     slow: ClassVar[set[str]] = set()
     fails: ClassVar[bool] = False
 
-    def __init__(self, path: Path, width: int, height: int) -> None:
-        self._is_warm_up = path.name == "warm-up.mp4"
+    def __init__(self, place: Path | BytesIO, width: int, height: int) -> None:
+        self._is_warm_up = isinstance(place, BytesIO)
         self._start("open")
-        super().__init__(path, width, height)
+        super().__init__(place, width, height)
 
     def add(self, frame: Frame, index: int) -> None:
         self._start("encode")

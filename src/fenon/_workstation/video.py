@@ -12,8 +12,8 @@ import sys
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from fractions import Fraction
+from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Protocol, cast
 
@@ -131,8 +131,9 @@ def jpeg(frame: Frame) -> bytes:
 
 
 class Movie:
-    def __init__(self, path: Path, width: int, height: int) -> None:
-        output = cast(_Container, av.open(str(path), "w", format="mp4"))
+    def __init__(self, place: Path | BytesIO, width: int, height: int) -> None:
+        file = str(place) if isinstance(place, Path) else place
+        output = cast(_Container, av.open(file, "w", format="mp4"))
         stream = output.add_stream("libx264", WORKSTATION_LIMITS.take_hz)
         stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
         stream.options = {"preset": "veryfast", "crf": "20"}
@@ -161,7 +162,7 @@ class Movie:
 
 
 def warm_up() -> None:
-    with suppress(Exception), TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        movie = Movie(Path(folder) / "warm-up.mp4", _WARM_UP_SIZE, _WARM_UP_SIZE)
+    with suppress(Exception):
+        movie = Movie(BytesIO(), _WARM_UP_SIZE, _WARM_UP_SIZE)
         movie.add(VideoFrame(_WARM_UP_SIZE, _WARM_UP_SIZE, "yuv420p"), 0)
         movie.close()
