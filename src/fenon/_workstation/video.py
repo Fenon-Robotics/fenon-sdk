@@ -35,6 +35,7 @@ _CAPABILITIES_AT = 84
 _HAS_OWN_CAPABILITIES = 0x80000000
 _VIDEO_CAPTURE = 0x00000001
 _TICK = Fraction(1, WORKSTATION_LIMITS.take_hz)
+_WARM_UP_SIZE = 64
 
 
 class _Packet(Protocol):
@@ -155,3 +156,15 @@ class Movie:
     def _mux(self, packets: Iterable[_Packet]) -> None:
         for packet in packets:
             self._output.mux(packet)
+
+
+def warm_up(folder: Path) -> None:
+    path = folder / "warm-up.mp4"
+    try:
+        movie = Movie(path, _WARM_UP_SIZE, _WARM_UP_SIZE)
+        try:
+            movie.add(VideoFrame(_WARM_UP_SIZE, _WARM_UP_SIZE, "yuv420p"), 0)
+        finally:
+            movie.close()
+    finally:
+        path.unlink(missing_ok=True)

@@ -413,20 +413,26 @@ def test_a_camera_that_ended_is_silent_at_once(tmp_path: Path, error: type[Excep
         cameras.close()
 
 
-def test_films_that_take_long_to_open_do_not_end_the_take(
+def test_a_video_encoder_that_starts_slowly_does_not_end_the_take(
     recorder: Recorder, cameras: Cameras, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    class SlowMovie(Movie):
+    opened: list[str] = []
+
+    class ColdMovie(Movie):
         def __init__(self, path: Path, width: int, height: int) -> None:
-            time.sleep(0.3)
+            if not opened:
+                time.sleep(0.3)
+            opened.append(path.name)
             super().__init__(path, width, height)
 
-    monkeypatch.setattr("fenon._workstation.takes.Movie", SlowMovie)
+    for module in ("takes", "video"):
+        monkeypatch.setattr(f"fenon._workstation.{module}.Movie", ColdMovie)
     record(recorder, cameras)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
     assert recorder.state.problem is None
     assert recorder.state.seconds >= 0.3
+    assert names(recorder, taken_id(recorder)) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
 
 
 def test_a_take_that_ends_before_its_first_picture_says_why(
