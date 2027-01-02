@@ -26,7 +26,8 @@ moves the arm.
 
 ``_partly_on`` has the joints of a start from just before each is switched on, and ``_switched_on`` the ones
 it left on, until each has been seen off: one that comes back on after that isn't ours. ``_releases`` names
-the arms a person wants off, whoever switched them on. All go by the arm's ID, so they outlive an unplug, and
+the arms a person wants off, whoever switched them on, by the number of the last time they asked: only
+switching off that began after it can settle it. All go by the arm's ID, so they outlive an unplug, and
 move with it when a second board with the same serial number changes that ID. A silent motor doesn't stop the
 others from being switched off, each one confirmed off is forgotten at once, and a person's Stop never waits
 for a look at the power. When the program ends it switches off every joint in ``_switched_on``, opening its
@@ -201,7 +202,8 @@ class Rig:
         self._pairs: list[_Pair] = []
         self._switched_on: dict[str, set[int]] = {}
         self._not_ours: set[str] = set()
-        self._releases: set[str] = set()
+        self._releases: dict[str, int] = {}
+        self._asked = 0
         self._paces: dict[str, Pace] = {}
         self._partly_on: dict[str, set[int]] = {}
         self._seen: dict[str, Board] = {}
@@ -320,7 +322,7 @@ class Rig:
                     self._pairs.remove(pair)
                     pair = None
                 busy = {arm for other in self._pairs for arm in (other.leader, other.follower)}
-                is_free = not (busy | set(self._attempts) | self._releases | set(self._partly_on)) & {
+                is_free = not (busy | set(self._attempts) | set(self._releases) | set(self._partly_on)) & {
                     leader,
                     follower,
                 }
@@ -349,14 +351,15 @@ class Rig:
             if arm not in self._seen:
                 arm = self._renamed.get(arm, arm)
             if arm in self._known | set(self._switched_on):
-                self._releases.add(arm)
+                self._asked += 1
+                self._releases[arm] = self._asked
             for pair in [pair for pair in self._pairs if arm in (pair.leader, pair.follower)]:
                 pair.ended.set()
                 self._pairs.remove(pair)
 
     def stop_all(self) -> None:
         with self._lock:
-            here = {reader.board.id for reader in self._readers.values() if reader.reading.status == "ready"}
+            here = {reader.board.id for reader in self._readers.values()}
             followers = {pair.follower for pair in self._pairs}
             arms = self._tracked() | self._last_seen_on | followers | (here & self._known)
         for arm in arms:
@@ -367,7 +370,7 @@ class Rig:
             return sorted(self._tracked() | self._last_seen_on)
 
     def _tracked(self) -> set[str]:
-        return self._releases | set(self._switched_on) | set(self._partly_on)
+        return set(self._releases) | set(self._switched_on) | set(self._partly_on)
 
     def _has_power_to_drop(self, arm: str) -> bool:
         with self._lock:
@@ -385,23 +388,22 @@ class Rig:
                 _take_away(self._switched_on, arm, {motor})
 
         with self._lock:
-            is_all = arm in self._releases
+            asked = self._releases.get(arm)
             some = set(self._partly_on.get(arm, ()))
             if self._stop.is_set():
                 some |= self._switched_on.get(arm, set())
-        if is_all:
+        if asked is not None:
             if _is_so101(bus) and not switch_off(bus, on_off=forget):
-                self._note_off(arm, bus, is_released=True)
+                self._note_off(arm, bus, released=asked)
         elif some and _is_so101(bus) and not switch_off(bus, some, on_off=forget):
             with suppress(MotorSilentError):
                 self._look_at_power(arm, bus)
 
-    def _note_off(self, arm: str, bus: MotorBus, *, is_released: bool = False) -> None:
+    def _note_off(self, arm: str, bus: MotorBus, *, released: int | None = None) -> None:
         with self._lock:
-            if is_released:
-                self._releases.discard(arm)
-            elif arm in self._releases:
+            if self._releases.get(arm) != released:
                 return
+            self._releases.pop(arm, None)
             self._switched_on.pop(arm, None)
             self._last_seen_on.discard(arm)
             self._not_ours.discard(arm)
@@ -414,7 +416,7 @@ class Rig:
             if pace is None or arm in self._last_seen_on | set(self._switched_on) | set(self._partly_on):
                 return
         with suppress(MotorSilentError):
-            if _is_so101(bus) and put_pace(bus, pace):
+            if _is_so101(bus) and not _has_power(bus) and put_pace(bus, pace):
                 with self._lock:
                     self._paces.pop(arm, None)
 
@@ -450,10 +452,12 @@ class Rig:
         return gone[0] if len(gone) == len(new) == 1 else None
 
     def _rename(self, old: str, new: str) -> None:
-        for arms in (self._not_ours, self._releases, self._known, self._last_seen_on):
+        for arms in (self._not_ours, self._known, self._last_seen_on):
             if old in arms:
                 arms.discard(old)
                 arms.add(new)
+        if old in self._releases:
+            self._releases[new] = self._releases.pop(old)
         if old in self._paces:
             self._paces[new] = self._paces.pop(old)
         for joints in (self._partly_on, self._switched_on):
@@ -719,6 +723,7 @@ class Rig:
                     motors_on=self._look_at_power(reader.board.id, bus),
                 )
                 history.clear()
+            was_wanted_off = self._is_wanted_off(reader.board.id)
             if self._has_power_to_drop(reader.board.id):
                 self._release(reader.board.id, bus)
                 ready = replace(ready, motors_on=self._see_power(reader.board.id, bus))
@@ -741,7 +746,6 @@ class Rig:
             began = self._monotonic()
             is_leading = pair is not None and pair.leader == reader.board.id and not pair.is_over
             source = bus.strictly() if is_leading else bus
-            was_wanted_off = self._is_wanted_off(reader.board.id)
             joints: dict[str, int] = {}
             for name, motor in SO101_JOINTS.items():
                 if not was_wanted_off and self._is_wanted_off(reader.board.id):
@@ -913,6 +917,8 @@ class Rig:
         try:
             calibration.release(is_wanted)
             while is_wanted():
+                if self._is_wanted_off(reader.board.id):
+                    self._release(reader.board.id, bus)
                 action = _next(attempt.actions)
                 if action == "set_middle":
                     calibration.set_middle()
@@ -935,6 +941,10 @@ def _take_away(joints: dict[str, set[int]], arm: str, motors: set[int]) -> None:
         joints[arm] = left
     else:
         joints.pop(arm, None)
+
+
+def _has_power(bus: MotorBus) -> bool:
+    return any(bus.number(motor, TORQUE, 1) for motor in SO101_JOINTS.values())
 
 
 def _is_so101(bus: MotorBus) -> bool:
