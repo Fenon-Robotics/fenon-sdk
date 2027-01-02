@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from threading import Event
 from threading import enumerate as enumerate_threads
+from typing import ClassVar
 
 import av
 import pytest
@@ -413,25 +414,55 @@ def test_a_camera_that_ended_is_silent_at_once(tmp_path: Path, error: type[Excep
         cameras.close()
 
 
-def test_a_video_encoder_that_starts_slowly_does_not_end_the_take(
-    recorder: Recorder, cameras: Cameras, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    opened: list[str] = []
+class ColdMovie(Movie):
+    slow: ClassVar[set[str]] = set()
+    fails: ClassVar[bool] = False
 
-    class ColdMovie(Movie):
-        def __init__(self, path: Path, width: int, height: int) -> None:
-            if not opened:
-                time.sleep(0.3)
-            opened.append(path.name)
-            super().__init__(path, width, height)
+    def __init__(self, path: Path, width: int, height: int) -> None:
+        self._is_warm_up = path.name == "warm-up.mp4"
+        self._start("open")
+        super().__init__(path, width, height)
 
+    def add(self, frame: Frame, index: int) -> None:
+        self._start("encode")
+        if self._is_warm_up and self.fails:
+            raise MemoryError
+        super().add(frame, index)
+
+    def _start(self, part: str) -> None:
+        if part in self.slow:
+            self.slow.remove(part)
+            time.sleep(0.3)
+
+
+@pytest.fixture
+def cold(monkeypatch: pytest.MonkeyPatch) -> type[ColdMovie]:
     for module in ("takes", "video"):
         monkeypatch.setattr(f"fenon._workstation.{module}.Movie", ColdMovie)
+    monkeypatch.setattr(ColdMovie, "slow", set())
+    monkeypatch.setattr(ColdMovie, "fails", False)
+    return ColdMovie
+
+
+@pytest.mark.parametrize("part", ["open", "encode"])
+def test_a_video_encoder_that_starts_slowly_does_not_end_the_take(
+    recorder: Recorder, cameras: Cameras, cold: type[ColdMovie], part: str
+):
+    cold.slow.add(part)
     record(recorder, cameras)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
     assert recorder.state.problem is None
     assert recorder.state.seconds >= 0.3
+    assert names(recorder, taken_id(recorder)) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
+
+
+def test_a_take_goes_on_when_the_warm_up_fails(recorder: Recorder, cameras: Cameras, cold: type[ColdMovie]):
+    cold.fails = True
+    record(recorder, cameras)
+    recorder.stop()
+    until(lambda: recorder.state.step == "check")
+    assert recorder.state.problem is None
     assert names(recorder, taken_id(recorder)) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
 
 

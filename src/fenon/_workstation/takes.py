@@ -5,6 +5,7 @@ per camera with exactly one picture per line. A camera and an arm run on their o
 the latest reading of each: at most a fifth of a second old, and never the same one more than five times
 running. When one can't keep that up, or this computer falls behind, the take ends there and says why. The
 video encoder is warmed up before the first moment: after an install it starts slower than a take may lag.
+That happens in a folder of its own, and a take goes on without it.
 
 Positions are motor ticks, and ``take.json`` keeps each arm's calibrated ranges, so they can be turned into
 angles later. Until the person has said whether it worked, a take waits in ``unanswered``; one left there by
@@ -240,7 +241,7 @@ class Recorder:
     def _write_moments(self, take: Take, folder: Path) -> tuple[int, TakeProblem | None]:
         videos: dict[CameraView, Movie] = {}
         sources = _Sources()
-        warm_up(folder)
+        warm_up()
         began, index, problem = self._monotonic(), 0, None
         try:
             with (folder / "signals.jsonl").open("w") as signals:

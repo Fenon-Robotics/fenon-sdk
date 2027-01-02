@@ -10,8 +10,10 @@ from __future__ import annotations
 import struct
 import sys
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Protocol, cast
 
@@ -158,13 +160,8 @@ class Movie:
             self._output.mux(packet)
 
 
-def warm_up(folder: Path) -> None:
-    path = folder / "warm-up.mp4"
-    try:
-        movie = Movie(path, _WARM_UP_SIZE, _WARM_UP_SIZE)
-        try:
-            movie.add(VideoFrame(_WARM_UP_SIZE, _WARM_UP_SIZE, "yuv420p"), 0)
-        finally:
-            movie.close()
-    finally:
-        path.unlink(missing_ok=True)
+def warm_up() -> None:
+    with suppress(Exception), TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        movie = Movie(Path(folder) / "warm-up.mp4", _WARM_UP_SIZE, _WARM_UP_SIZE)
+        movie.add(VideoFrame(_WARM_UP_SIZE, _WARM_UP_SIZE, "yuv420p"), 0)
+        movie.close()
