@@ -13,7 +13,9 @@ five USB cameras. The follow rules are SO101-Studio's, made stricter:
   starts again by itself, and an unplug always ends it.
 - Each joint is read, then told its next goal, and its answer is checked for a fault before the next joint. The wrist roll
   keeps 300 ticks clear of its encoder's zero, where a motor would go back the long way round; pushed across it anyway,
-  it holds where it is.
+  it holds where it is. A joint that loses its power while its motor still answers ends the copying at once: the others
+  keep their last goal, and the page says the arm was lost. Its power comes in the same answer as its position, so a round
+  takes no longer for it, and a Stop is looked for before every reading.
 - Copying starts only between two arms placed as a pair at that moment, with a picture from every placed camera until
   the motors are on. Losing one, or the page, before that ends the start for good, so the motors never come on by
   themselves when the picture is back. A write that wasn't allowed ends the start.
@@ -25,7 +27,9 @@ five USB cameras. The follow rules are SO101-Studio's, made stricter:
   The program knows this joint by joint: one seen off is no longer ours, so if something else switches it back on, it
   keeps its goal and its power while the others are switched off.
   Each joint confirmed off is forgotten at once, even if the cable fails before the next. An arm joins only with power on
-  every joint, and a person's Stop never waits for a look at the power.
+  every joint, and Stop arms reaches
+  every arm that answers, whatever its last look said. Only the switching off it asked for can end it, never a look at the
+  power, and it goes before the readings still to come.
 - Stop, the page and the cameras are asked last, right before each joint is told anything, and a start that is over tells
   neither of its two arms anything more.
 

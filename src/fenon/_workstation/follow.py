@@ -15,7 +15,9 @@ From there its goal walks towards the arm in hand at a limited speed, slowly for
 motors get the same limit themselves (``Pace``), and a goal never gets further than ``furthest_lead_ticks``
 ahead of the joint, so an arm that was blocked doesn't snap free. Each joint is read, then told its next
 goal, and has to confirm it without a fault before the next joint's turn; a round that takes too long ends
-the copying. A goal never leaves the calibrated range.
+the copying, and so does a joint found without power (``PowerLostError``): the others keep their last goal.
+A goal never leaves the calibrated range. Power and position come from one read, used while lining up too, so
+a motor that can't answer it is never switched on.
 
 ``step`` is called for every reading. It stops walking, and the arm holds its last goal, as soon as the page
 goes quiet or the arm in hand stops answering. It never starts again by itself: a new ``Follower`` has to
@@ -68,6 +70,10 @@ class NotCalibratedError(Exception):
 
 
 class AlreadyOnError(Exception):
+    pass
+
+
+class PowerLostError(MotorSilentError):
     pass
 
 
@@ -196,7 +202,7 @@ class Follower:
 
     def _line_up(self, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]) -> None:
         self._powered()
-        self.joints = {name: self._bus.position(motor) for name, motor in SO101_JOINTS.items()}
+        self.joints = {name: self._bus.power_and_position(motor)[1] for name, motor in SO101_JOINTS.items()}
         lead = self._fresh(leader)
         apart = (
             tuple(SO101_JOINTS)
@@ -261,6 +267,12 @@ class Follower:
             self._before_enable(motor)
             return True
 
+        def has_power(motor: int) -> bool:
+            is_on = self._is_as_before(motor, was_on | tried)
+            if not is_on:
+                tried.discard(motor)
+            return is_on
+
         self._before_pace()
         is_done = False
         try:
@@ -276,10 +288,7 @@ class Follower:
                     self._bus, motor, TORQUE, 1, 1, lambda name=name, motor=motor: may_enable(name, motor)
                 ):
                     return False
-            is_done = all(
-                self._is_as_before(motor, was_on | tried) and is_ready_at_goal(name)
-                for name, motor in SO101_JOINTS.items()
-            )
+            is_done = all(has_power(motor) and is_ready_at_goal(name) for name, motor in SO101_JOINTS.items())
             if is_done:
                 self.ours |= tried
             return is_done
@@ -332,7 +341,14 @@ class Follower:
     def _may_go_on(
         self, name: str, motor: int, leader: Callable[[], LeaderSample | None], may_move: Callable[[], bool]
     ) -> bool:
-        at = self.joints[name] = self._bus.position(motor)
+        if not may_move():
+            self.state = FollowState("holding", "page_gone")
+            return False
+        has_power, at = self._bus.power_and_position(motor)
+        if not has_power:
+            self.ours.discard(motor)
+            raise PowerLostError(f"Motor {motor} lost its power.")
+        self.joints[name] = at
         ahead = WORKSTATION_LIMITS.furthest_lead_ticks
         self._keep_pace()
         if not may_move():

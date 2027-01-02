@@ -1,6 +1,7 @@
 """A robot arm copying the arm in hand: lining up, its speed, what stops it, and that it never jumps."""
 
 from collections.abc import Callable
+from typing import ClassVar
 
 import pytest
 
@@ -10,6 +11,7 @@ from fenon._workstation.follow import (
     Follower,
     LeaderSample,
     NotCalibratedError,
+    PowerLostError,
     calibrated_ranges,
     switch_off,
 )
@@ -722,3 +724,91 @@ def test_a_rollback_cut_short_only_keeps_the_joints_not_confirmed_off():
     with pytest.raises(OSError, match="unplugged"):
         pair.step()
     assert pair.follower.left_on == {2, 3}
+
+
+@pytest.mark.parametrize("motor", [1, 3, 6])
+def test_a_joint_that_loses_its_power_while_copying_stops_the_others(motor: int):
+    pair = Pair.over(arm_at())
+    pair.join()
+    pair.arm.registers[motor][40] = 0
+    pair.arm.written.clear()
+    with pytest.raises(PowerLostError):
+        pair.step(**dict.fromkeys(SO101_JOINTS, 2300))
+    assert [written for written, _, _ in pair.arm.written] == list(range(1, motor))
+    assert motor not in pair.follower.ours
+    assert powered(pair.arm) == set(SO101_JOINTS.values()) - {motor}
+
+
+def test_a_joint_found_off_at_the_last_look_is_not_told_to_switch_off_again():
+    arm = arm_at()
+    pair = Pair(arm)
+
+    class Dropping(PretendArm):
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (1, 0x02, 40) and self.registers[6][40]:
+                self.registers[1][40] = 0
+            return super().write(data)
+
+    arm.__class__ = Dropping
+    pair.step()
+    assert pair.follower.state.step == "lining_up"
+    assert (1, 40, 0) not in arm.written
+    assert {motor for motor, address, value in arm.written if (address, value) == (40, 0)} == {2, 3, 4, 5, 6}
+    assert powered(arm) == set()
+    assert pair.follower.left_on == set()
+
+
+def test_looking_at_the_power_adds_nothing_to_a_round():
+    class Counting(PretendArm):
+        asked: ClassVar[list[tuple[int, int]]] = []
+
+        def write(self, data: bytes, /) -> int:
+            self.asked.append((data[2], data[4]))
+            return super().write(data)
+
+    pair = Pair(arm_at())
+    pair.join()
+    pair.arm.__class__ = Counting
+    pair.step(shoulder_pan=2300)
+    assert Counting.asked == [(motor, does) for motor in SO101_JOINTS.values() for does in (0x02, 0x03)]
+
+
+def test_a_stop_is_seen_before_the_next_joint_is_read():
+    class Counting(PretendArm):
+        asked: ClassVar[list[int]] = []
+
+        def write(self, data: bytes, /) -> int:
+            self.asked.append(data[2])
+            return super().write(data)
+
+    pair = Pair(arm_at())
+    pair.join()
+    pair.arm.__class__ = Counting
+    pair.may_move = lambda: len(Counting.asked) < 2
+    pair.step(shoulder_pan=2300)
+    assert pair.follower.state.step == "holding"
+    assert Counting.asked == [1, 1]
+
+
+@pytest.mark.parametrize("position", [0, 255, 256, 2048, 4095])
+def test_power_and_position_come_from_one_answer(position: int):
+    arm = arm_at(shoulder_pan=position)
+    bus = MotorBus(arm)
+    assert bus.power_and_position(1) == (False, position) == (False, bus.position(1))
+    arm.registers[1].update({40: 1, 42: position})
+    assert bus.power_and_position(1) == (True, position)
+
+
+def test_a_motor_that_cannot_answer_for_power_and_position_together_is_never_switched_on():
+    class Older(PretendArm):
+        def write(self, data: bytes, /) -> int:
+            if data[4] == 0x02 and data[2] == 6 and data[6] > 2:
+                return len(data)
+            return super().write(data)
+
+    arm = arm_at()
+    pair = Pair(arm)
+    arm.__class__ = Older
+    with pytest.raises(MotorSilentError):
+        pair.step()
+    assert arm.written == []

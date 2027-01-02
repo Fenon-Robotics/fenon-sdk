@@ -10,7 +10,7 @@ import pytest
 from fenon._workstation import follow as follow_module
 from fenon._workstation import rig as rig_module
 from fenon._workstation.config import WorkstationLimits
-from fenon._workstation.motors import SO101_JOINTS, BoardLink
+from fenon._workstation.motors import SO101_JOINTS, BoardLink, MotorBus
 from fenon._workstation.ports import Board
 from fenon._workstation.pretend import PretendArm
 from fenon._workstation.rig import ArmReading, PairReading, Rig
@@ -934,3 +934,223 @@ def test_stopping_does_not_wait_for_a_look_at_every_joint(bench: Bench, rig: Rig
     rig.stop_all()
     until(rig, lambda: not is_on(arm))
     assert 0 in looks[:2]
+
+
+def test_a_joint_without_power_ends_the_copying_and_can_be_let_go(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.registers[3][40] = 0
+    until(rig, lambda: pair(rig).problem == "arm_lost", stay="one")
+    held = {motor: bench.robot.registers[motor][42] for motor in STILL}
+    bench.hand.positions = {**STILL, 1: 2400}
+    time.sleep(0.05)
+    assert {motor: bench.robot.registers[motor][42] for motor in STILL} == held
+    until(rig, lambda: robot(rig).status == "ready" and bool(robot(rig).motors_on))
+    rig.let_go("ROBOT")
+    until(rig, lambda: not is_on(bench.robot))
+
+
+@pytest.mark.parametrize("misses", [1, 2])
+def test_an_idle_arm_is_only_silent_once_its_power_is_missed_twice(bench: Bench, rig: Rig, misses: int):
+    attempts = WorkstationLimits().read_attempts * misses
+    seen: list[str] = []
+    report = rig._report
+
+    def watched(reader: rig_module._Reader, reading: ArmReading, *extra: ArmReading) -> None:
+        if reading.id == "ROBOT":
+            seen.append(reading.status)
+        report(reader, reading, *extra)
+
+    class Missing(PretendArm):
+        left = attempts
+
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (3, 0x02, 40) and self.left:
+                self.left -= 1
+                return len(data)
+            return super().write(data)
+
+    rig._report = watched
+    bench.robot.__class__ = Missing
+    until(rig, lambda: getattr(bench.robot, "left", 1) == 0)
+    seen_by_now = len(seen)
+    until(rig, lambda: len(seen) > seen_by_now + 3)
+    assert ("silent" in seen) == (misses == 2)
+
+
+def test_an_arm_switched_on_just_as_its_power_is_missed_is_never_said_to_be_off(bench: Bench, rig: Rig):
+    arm = bench.robot
+    said: list[bool] = []
+    report = rig._report
+
+    def watched(reader: rig_module._Reader, reading: ArmReading, *extra: ArmReading) -> None:
+        report(reader, reading, *extra)
+        if reading.id == "ROBOT" and reading.status == "ready" and arm.registers[3][40]:
+            said.append(reading.motors_on)
+
+    class Missing(PretendArm):
+        left = WorkstationLimits().read_attempts
+
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (3, 0x02, 40) and self.left:
+                self.left -= 1
+                self.registers[3][40] = 1
+                return len(data)
+            return super().write(data)
+
+    rig._report = watched
+    arm.__class__ = Missing
+    until(rig, lambda: len(said) > 3)
+    assert all(said)
+    rig.stop_all()
+    until(rig, lambda: not is_on(arm))
+
+
+@pytest.mark.parametrize("at", ["first", "last"])
+def test_a_stop_during_a_look_at_the_power_is_never_lost(bench: Bench, rig: Rig, at: str):
+    arm = bench.robot
+    last = 1 if at == "first" else 6
+
+    class Meddled(PretendArm):
+        is_done = False
+
+        def read(self, size: int = 1, /) -> bytes:
+            reply = super().read(size)
+            if size == 7 and len(reply) == 7 and reply[2] == last and not self.is_done:
+                self.is_done = True
+                self.registers[1][40] = 1
+                rig.stop_all()
+            return reply
+
+    arm.__class__ = Meddled
+    until(rig, lambda: getattr(arm, "is_done", False))
+    until(rig, lambda: not is_on(arm) and (1, 40, 0) in arm.written)
+
+
+def test_stop_arms_reaches_an_arm_that_came_on_since_the_last_look(bench: Bench, rig: Rig):
+    for arm in (bench.hand, bench.robot):
+        arm.registers[2][40] = 1
+    rig.stop_all()
+    until(rig, lambda: not is_on(bench.hand) and not is_on(bench.robot))
+    until(rig, lambda: rig.maybe_on() == [])
+
+
+def test_a_stop_goes_before_the_rest_of_the_readings(bench: Bench, rig: Rig):
+    arm = bench.robot
+    after: list[tuple[int, int]] = []
+
+    class Counting(PretendArm):
+        is_stopped = False
+
+        def write(self, data: bytes, /) -> int:
+            if self.is_stopped:
+                after.append((data[4], data[5]))
+            sent = super().write(data)
+            if (data[2], data[4], data[5]) == (1, 0x02, 56) and not self.is_stopped:
+                self.is_stopped = True
+                rig.stop_all()
+            return sent
+
+    arm.__class__ = Counting
+    until(rig, lambda: (1, 40, 0) in arm.written)
+    assert (0x02, 56) not in after[: after.index((0x03, 40))]
+
+
+def test_a_moving_pretend_arm_answers_with_one_position():
+    arm = PretendArm()
+    seen = iter([255, 256])
+    arm._reported = lambda motor: next(seen)
+    assert MotorBus(arm).power_and_position(1) == (False, 255)
+
+
+def test_a_stop_still_waiting_for_a_silent_motor_keeps_reporting_the_arm(bench: Bench, rig: Rig):
+    join(rig)
+    bench.robot.silent = {3}
+    rig.stop_all()
+    until(rig, lambda: robot(rig).status == "silent" and bool(robot(rig).motors_on))
+    bench.robot.silent = set()
+    until(rig, lambda: robot(rig).status == "ready" and not is_on(bench.robot) and rig.maybe_on() == [])
+
+
+def test_a_second_stop_while_the_first_is_carried_out_is_carried_out_too(bench: Bench, rig: Rig):
+    arm = bench.robot
+
+    class Meddled(PretendArm):
+        is_done = False
+
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (4, 0x03, 40) and not self.is_done:
+                self.is_done = True
+                self.registers[1][40] = 1
+                rig.stop_all()
+            return super().write(data)
+
+    arm.__class__ = Meddled
+    rig.stop_all()
+    until(rig, lambda: getattr(arm, "is_done", False))
+    until(rig, lambda: not is_on(arm) and rig.maybe_on() == [])
+
+
+def test_stop_arms_reaches_an_arm_that_is_not_answering_right_now(bench: Bench, rig: Rig):
+    bench.robot.silent = set(SO101_JOINTS.values())
+    until(rig, lambda: robot(rig).status == "silent")
+    bench.robot.registers[2][40] = 1
+    rig.stop_all()
+    bench.robot.silent = set()
+    until(rig, lambda: not is_on(bench.robot) and rig.maybe_on() == [])
+
+
+def test_stop_arms_reaches_an_arm_that_is_being_calibrated(bench: Bench, rig: Rig):
+    rig.calibrate("ROBOT", "attempt", "start")
+    until(rig, lambda: (state := robot(rig).calibration) is not None and state.step == "middle")
+    bench.robot.registers[2][40] = 1
+    rig.stop_all()
+    until(rig, lambda: not is_on(bench.robot))
+    found = robot(rig).calibration
+    assert found is not None
+    assert found.step == "middle"
+
+
+def test_a_stop_during_the_look_at_the_power_goes_before_the_positions(bench: Bench, rig: Rig):
+    arm = bench.robot
+    after: list[tuple[int, int]] = []
+
+    class Counting(PretendArm):
+        is_stopped = False
+
+        def write(self, data: bytes, /) -> int:
+            if self.is_stopped:
+                after.append((data[4], data[5]))
+            sent = super().write(data)
+            if (data[2], data[4], data[5]) == (6, 0x02, 40) and not self.is_stopped:
+                self.is_stopped = True
+                rig.stop_all()
+            return sent
+
+    arm.__class__ = Counting
+    until(rig, lambda: (1, 40, 0) in arm.written)
+    assert (0x02, 56) not in after[: after.index((0x03, 40))]
+
+
+def test_speeds_are_not_put_back_on_a_joint_that_has_power(bench: Bench, rig: Rig):
+    for motor in STILL:
+        bench.robot.registers[motor].update({41: 20, 46: 700})
+    join(rig)
+    arm = bench.robot
+
+    class Meddled(PretendArm):
+        is_done = False
+
+        def write(self, data: bytes, /) -> int:
+            if (data[2], data[4], data[5]) == (6, 0x03, 40) and not self.is_done:
+                self.is_done = True
+                self.registers[1][40] = 1
+            return super().write(data)
+
+    arm.__class__ = Meddled
+    arm.written.clear()
+    rig.let_go("ROBOT")
+    until(rig, lambda: getattr(arm, "is_done", False) and robot(rig).stays_on)
+    assert not [address for _, address, _ in arm.written if address in (41, 46)]
+    rig.stop_all()
+    until(rig, lambda: [arm.registers[motor][46] for motor in STILL] == [700] * 6)
+    assert not is_on(arm)

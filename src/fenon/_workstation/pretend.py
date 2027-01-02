@@ -99,12 +99,10 @@ class PretendArm:
         if motor in SO101_JOINTS.values() and motor not in self.silent:
             if instruction == 0x02:
                 [size] = values
-                if address == 56 and self.before_read is not None:
+                if address <= 56 < address + size and self.before_read is not None:
                     self.before_read()
-                value = self.model if address == 3 else self._reported(motor) if address == 56 else None
-                stored = self.registers[motor][address] if value is None else value
                 fault, self.fault_once = self.fault or (32 if self.fault_once else 0), False
-                answer = bytes((motor, size + 2, fault)) + stored.to_bytes(size, "little")
+                answer = bytes((motor, size + 2, fault)) + self._answer(motor, address, size)
             else:
                 if self.before_write is not None:
                     self.before_write(motor, address)
@@ -122,6 +120,15 @@ class PretendArm:
                 answer = bytes((motor, 2, self.fault or self.write_fault))
             self._reply = b"\xff\xff" + answer + bytes((checksum(answer),))
         return len(data)
+
+    def _answer(self, motor: int, address: int, size: int) -> bytes:
+        if address == 3:
+            return self.model.to_bytes(size, "little")
+        if address <= 56 < address + size:
+            position = self._reported(motor)
+            known = {56: position & 0xFF, 57: position >> 8, 40: self.registers[motor][40]}
+            return bytes(known.get(at, 0) for at in range(address, address + size))
+        return self.registers[motor][address].to_bytes(size, "little")
 
     def _keep(self, motor: int, address: int, values: bytes) -> None:
         if {**self._STORED, **self._LIVE}.get(address) != len(values):
