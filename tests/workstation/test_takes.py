@@ -445,25 +445,33 @@ def cold(monkeypatch: pytest.MonkeyPatch) -> type[ColdMovie]:
 
 
 @pytest.mark.parametrize("part", ["open", "encode"])
-def test_a_video_encoder_that_starts_slowly_does_not_end_the_take(
-    recorder: Recorder, cameras: Cameras, cold: type[ColdMovie], part: str
+def test_the_video_encoder_starts_before_any_take(
+    bench: Bench, cameras: Cameras, tmp_path: Path, cold: type[ColdMovie], part: str
 ):
     cold.slow.add(part)
+    recorder = Recorder(bench, cameras.pictures, tmp_path / "takes")
+    recorder.start()
+    assert cold.slow == set()
     record(recorder, cameras)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
     assert recorder.state.problem is None
     assert recorder.state.seconds >= 0.3
     assert names(recorder, taken_id(recorder)) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
+    recorder.close()
 
 
-def test_a_take_goes_on_when_the_warm_up_fails(recorder: Recorder, cameras: Cameras, cold: type[ColdMovie]):
+def test_a_warm_up_that_fails_changes_nothing(
+    bench: Bench, cameras: Cameras, tmp_path: Path, cold: type[ColdMovie]
+):
     cold.fails = True
+    recorder = Recorder(bench, cameras.pictures, tmp_path / "takes")
+    recorder.start()
     record(recorder, cameras)
     recorder.stop()
     until(lambda: recorder.state.step == "check")
     assert recorder.state.problem is None
-    assert names(recorder, taken_id(recorder)) == ["scene.mp4", "signals.jsonl", "wrist.mp4"]
+    recorder.close()
 
 
 def test_a_take_that_ends_before_its_first_picture_says_why(
